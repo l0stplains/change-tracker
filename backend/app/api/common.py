@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import utc_now
 from app.core.errors import APIError
-from app.models import CheckRun, Monitor
+from app.models import ChangeEvent, CheckRun, Monitor
 
 T = TypeVar("T")
 
@@ -70,14 +70,20 @@ def lock_monitor(db: Session, monitor_id: UUID, user_id: UUID) -> Monitor:
     return monitor
 
 
-def enqueue_run(db: Session, monitor: Monitor, *, change_event_id: UUID | None = None) -> CheckRun:
+def enqueue_run(db: Session, monitor: Monitor, *, change: ChangeEvent | None = None) -> CheckRun:
     # All producers serialize queue admission on the parent monitor row.
-    active = db.scalar(select(CheckRun.id).where(
+    active = db.execute(select(CheckRun.id, CheckRun.triggered_by).where(
         CheckRun.monitor_id == monitor.id, CheckRun.status.in_(("queued", "running")),
-    ).limit(1))
+    ).order_by(CheckRun.created_at, CheckRun.id).limit(1)).one_or_none()
     if active is not None:
-        raise APIError(409, "active_run_exists", "The monitor already has a queued or running check.")
-    run = CheckRun(monitor_id=monitor.id, status="queued", change_event_id=change_event_id, created_at=utc_now(),
-                   triggered_by="retry" if change_event_id is not None else "manual")
+        raise APIError(
+            409, "active_run_exists", "The monitor already has a queued or running check.",
+            details={"active_run_id": str(active.id), "triggered_by": active.triggered_by},
+        )
+    if change is not None and change.id is None:
+        db.add(change)
+        db.flush()
+    run = CheckRun(monitor_id=monitor.id, status="queued", change_event_id=change.id if change else None,
+                   created_at=utc_now(), triggered_by="retry" if change is not None else "manual")
     db.add(run)
     return run

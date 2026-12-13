@@ -23,10 +23,12 @@ def require_demo() -> None:
 
 
 def demo_view(target: DemoTarget, state: DemoValues, updated_at: datetime) -> DemoState:
+    settings = get_settings()
     title, lines = demo_content(state)
     return DemoState(target=target, state=state,
-                     url=f"{get_settings().demo_internal_base_url.rstrip('/')}/demo/{target}",
-                     plain_text_preview="\n".join([title, *lines]), updated_at=updated_at)
+                     url=f"{settings.demo_internal_base_url.rstrip('/')}/demo/{target}",
+                     plain_text_preview="\n".join([title, *lines]), updated_at=updated_at,
+                     demo_enabled=settings.demo_enabled)
 
 
 @router.get("/state/{target}")

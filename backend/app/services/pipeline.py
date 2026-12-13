@@ -7,9 +7,9 @@ from soupsieve import SelectorSyntaxError
 
 from app.core.database import serialize_sqlite_write, utc_now
 from app.models import ChangeEvent, CheckRun, Monitor, Snapshot
-from app.services.cleaner import clean_content, content_hash
+from app.services.cleaner import clean_content, clean_non_html, content_hash
 from app.services.differ import unified_text_diff
-from app.services.fetcher import FetchError, fetch_page
+from app.services.fetcher import HTML_CONTENT_TYPES, FetchError, fetch_page
 from app.services.llm import AnalysisError, AnalysisInput, analyze_change
 from app.services.notifier import deliver_pending_notification, queue_priority_notifications
 
@@ -78,7 +78,10 @@ def run_monitor_check(
     lock_token = target.lock_token
     try:
         result = fetch_page(target.url, target.fetch_mode)
-        content = clean_content(result.html, target.css_selector)
+        if result.content_type in HTML_CONTENT_TYPES:
+            content = clean_content(result.html, target.css_selector)
+        else:
+            content = clean_non_html(result.html, result.content_type)
     except FetchError as exc:
         fail_run(db, monitor_id, run_id, lock_token, exc.code, str(exc), exc.status)
         return

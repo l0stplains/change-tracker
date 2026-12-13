@@ -15,12 +15,14 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = Field(default="", repr=False)
     llm_model: str = ""
+    llm_fallback_model: str | None = None
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
     jwt_expire_seconds: int = Field(default=3600, gt=0)
     auth_rate_limit_per_ip: int = Field(default=30, gt=0)
     auth_rate_limit_per_email: int = Field(default=8, gt=0)
     auth_rate_limit_window_seconds: int = Field(default=60, gt=0)
     playwright_sandbox: bool = False
+    playwright_executable_path: str | None = None
     fetch_connect_timeout: float = Field(default=5, gt=0)
     fetch_read_timeout: float = Field(default=20, gt=0)
     fetch_max_bytes: int = Field(default=5242880, gt=0)
@@ -39,6 +41,11 @@ class Settings(BaseSettings):
     smtp_from: str | None = None
     webhook_signing_secret: str | None = Field(default=None, repr=False)
     log_level: str = "INFO"
+
+    @field_validator("llm_fallback_model", "playwright_executable_path")
+    @classmethod
+    def optional_setting(cls, value: str | None) -> str | None:
+        return (value.strip() or None) if value is not None else None
 
     @field_validator("cors_origins", mode="before")
     @classmethod

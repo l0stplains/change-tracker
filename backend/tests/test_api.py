@@ -173,8 +173,10 @@ def test_monitors(client, accounts, dns):
     assert set(monitor) == {"id", "url", "display_name", "preference_prompt", "interval_minutes",
                             "context_profile_id", "context_profile_name", "fetch_mode", "css_selector",
                             "is_active", "next_check_at", "last_checked_at", "last_run_status",
-                            "last_error_message", "created_at", "updated_at"}
+                            "last_error_message", "latest_snapshot_id", "latest_snapshot_chars",
+                            "created_at", "updated_at"}
     assert monitor["is_active"] and monitor["fetch_mode"] == "auto" and monitor["last_run_status"] is None
+    assert monitor["latest_snapshot_id"] is None and monitor["latest_snapshot_chars"] is None
     fail(client.patch(path, headers=auth, json={"context_profile_id": other_profile["id"]}), 404)
     fail(client.patch(path, headers=auth, json={"interval_minutes": 20}), 422)
     fail(client.patch(path, headers=auth, json={"display_name": None}), 422)
@@ -210,6 +212,26 @@ def test_monitors(client, accounts, dns):
     fail(client.get(path, headers=auth), 404)
 
 
+def test_monitor_preference_prompt_length(client, accounts, dns):
+    (_, auth), _ = accounts
+    max_prompt = "é" * 5000
+    monitor = create_monitor(client, auth, preference_prompt=max_prompt)
+    path = f'/api/monitors/{monitor["id"]}'
+    assert monitor["preference_prompt"] == max_prompt
+    over_limit = {"preference_prompt": max_prompt + "x"}
+    responses = [
+        client.post("/api/monitors", headers=auth, json={
+            "url": URL, "display_name": "Too long", "interval_minutes": 15, **over_limit,
+        }),
+        client.patch(path, headers=auth, json=over_limit),
+    ]
+    for response in responses:
+        error = fail(response, 422, "validation_error")
+        assert error["details"]["fields"][0]["location"] == ["body", "preference_prompt"]
+    updated = client.patch(path, headers=auth, json={"preference_prompt": "x" * 5000})
+    assert updated.status_code == 200 and updated.json()["preference_prompt"] == "x" * 5000
+
+
 def test_manual_queue_concurrency(client, accounts, dns, sessions):
     (_, auth), _ = accounts
     monitor = create_monitor(client, auth)
@@ -218,7 +240,9 @@ def test_manual_queue_concurrency(client, accounts, dns, sessions):
         responses = list(pool.map(lambda _: client.post(path + "/check-now", headers=auth, json={}), range(2)))
     assert sorted(response.status_code for response in responses) == [202, 409]
     queued = next(response.json() for response in responses if response.status_code == 202)
-    fail(next(response for response in responses if response.status_code == 409), 409, "active_run_exists")
+    conflict = fail(next(response for response in responses if response.status_code == 409),
+                    409, "active_run_exists")
+    assert conflict["details"] == {"active_run_id": queued["run_id"], "triggered_by": "manual"}
     runs = client.get(path + "/runs", headers=auth).json()["items"]
     assert len(runs) == 1 and runs[0]["id"] == queued["run_id"]
     assert runs[0]["triggered_by"] == "manual" and runs[0]["status"] == "queued"
@@ -321,18 +345,46 @@ def test_changes_and_cascades(client, accounts, history, sessions):
         assert db.scalar(select(func.count()).select_from(Notification)) == 1
 
 
+def test_monitor_snapshot_metadata_and_content_are_scoped_to_owner(client, accounts, history):
+    (_, auth), (_, other) = accounts
+    monitor, _, _, _, other_monitor, _, _ = history
+    path = f"/api/monitors/{monitor}"
+    snapshots = client.get(path + "/snapshots", headers=auth).json()["items"]
+    latest = next(item for item in snapshots if item["version"] == 3)
+    for monitor_view in (
+        client.get(path, headers=auth).json(),
+        client.get("/api/monitors", headers=auth).json()["items"][0],
+    ):
+        assert monitor_view["latest_snapshot_id"] == latest["id"]
+        assert monitor_view["latest_snapshot_chars"] == len("Original price")
+
+    old = next(item for item in snapshots if item["version"] == 2)
+    snapshot_path = f'{path}/snapshots/{old["id"]}'
+    detail = client.get(snapshot_path, headers=auth)
+    assert detail.status_code == 200
+    assert detail.json() == {
+        "id": old["id"], "monitor_id": str(monitor), "version": 2, "fetched_at": old["fetched_at"],
+        "content_text": "New price", "content_chars": len("New price"),
+    }
+    fail(client.get(snapshot_path, headers=other), 404)
+    fail(client.get(f'/api/monitors/{other_monitor}/snapshots/{old["id"]}', headers=other), 404)
+    fail(client.get(f"{path}/snapshots/00000000-0000-0000-0000-000000000000", headers=auth), 404)
+
+
 def test_notifications(client, accounts, history, dns, monkeypatch):
     monkeypatch.setattr("app.services.notifier.send_webhook", lambda *_: None)
     monkeypatch.setattr("app.services.notifier.send_email", lambda *_: None)
     (_, auth), (_, other) = accounts
     _, _, _, notification, _, _, other_notification = history
     settings = "/api/settings/notifications"
-    assert client.get(settings, headers=auth).json() == {"email_enabled": False, "webhook_url": None}
+    assert client.get(settings, headers=auth).json() == {
+        "email_enabled": False, "webhook_url": None, "email_provider_configured": False,
+    }
     fail(client.post(settings + "/test", headers=auth, json={"channel": "webhook"}), 422, "channel_unconfigured")
     fail(client.post(settings + "/test", headers=auth, json={"channel": "in_app"}), 422)
     fail(client.patch(settings, headers=auth, json={"webhook_url": "http://127.0.0.1/"}), 422, "unsafe_url")
     assert client.patch(settings, headers=auth, json={"webhook_url": URL, "email_enabled": True}).json() == {
-        "email_enabled": True, "webhook_url": URL,
+        "email_enabled": True, "webhook_url": URL, "email_provider_configured": False,
     }
     assert client.get(settings, headers=other).json()["webhook_url"] is None
     assert client.post(settings + "/test", headers=auth, json={"channel": "webhook"}).json() == {"status": "queued"}
@@ -340,7 +392,9 @@ def test_notifications(client, accounts, history, dns, monkeypatch):
     monkeypatch.setattr(get_settings(), "email_provider", "resend")
     monkeypatch.setattr(get_settings(), "resend_api_key", "test-key")
     assert client.post(settings + "/test", headers=auth, json={"channel": "email"}).status_code == 202
-    assert client.patch(settings, headers=auth, json={"webhook_url": None}).json()["webhook_url"] is None
+    assert client.patch(settings, headers=auth, json={"webhook_url": None}).json() == {
+        "email_enabled": True, "webhook_url": None, "email_provider_configured": True,
+    }
     notifications = "/api/notifications"
     item = client.get(notifications, headers=auth).json()["items"][0]
     assert set(item) == {"id", "change_event_id", "channel", "status", "is_read", "error", "sent_at", "created_at"}
@@ -351,6 +405,30 @@ def test_notifications(client, accounts, history, dns, monkeypatch):
     }
     assert client.get(notifications, headers=auth, params={"unread_only": True}).json()["items"] == []
     assert client.get(notifications + "/unread-count", headers=auth).json() == {"count": 0}
+
+
+def test_notification_email_provider_availability(client, accounts, sessions, monkeypatch):
+    (user_id, auth), _ = accounts
+    settings = get_settings()
+    path = "/api/settings/notifications"
+    monkeypatch.setattr(settings, "email_provider", "resend")
+    monkeypatch.setattr(settings, "resend_api_key", None)
+    assert client.get(path, headers=auth).json()["email_provider_configured"] is False
+    monkeypatch.setattr(settings, "resend_api_key", "test-key")
+    monkeypatch.setattr(settings, "resend_from", "")
+    assert client.get(path, headers=auth).json()["email_provider_configured"] is False
+    monkeypatch.setattr(settings, "email_provider", "smtp")
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_from", "tracker@example.com")
+    monkeypatch.setattr(settings, "smtp_username", "tracker")
+    monkeypatch.setattr(settings, "smtp_password", None)
+    assert client.get(path, headers=auth).json()["email_provider_configured"] is False
+    monkeypatch.setattr(settings, "smtp_password", "test-password")
+    assert client.patch(path, headers=auth, json={"email_enabled": False}).json() == {
+        "email_enabled": False, "webhook_url": None, "email_provider_configured": True,
+    }
+    with sessions() as db:
+        assert db.get(User, UUID(user_id)).notification_settings == {"email_enabled": False, "webhook_url": None}
 
 
 @pytest.mark.parametrize("url", [
@@ -371,7 +449,8 @@ def test_demo(client, monkeypatch, accounts, dns):
     product = "/api/demo/state/product"
     baseline = client.get(jobs).json()
     assert baseline["url"] == "http://api:8000/demo/jobs"
-    assert set(baseline) == {"target", "state", "url", "plain_text_preview", "updated_at"}
+    assert set(baseline) == {"target", "state", "url", "plain_text_preview", "updated_at", "demo_enabled"}
+    assert baseline["demo_enabled"] is True
     html = client.get("/demo/jobs")
     assert html.status_code == 200 and html.headers["content-type"].startswith("text/html")
     assert "Junior Backend Developer | Terbuka · remote · 0–1 tahun" in html.text
@@ -396,7 +475,8 @@ def test_demo(client, monkeypatch, accounts, dns):
     monkeypatch.setattr(get_settings(), "demo_enabled", False)
     fail(client.post(jobs, json={"preset": "baseline"}), 404)
     fail(client.post("/api/demo/product/toggle", json={}), 404)
-    assert client.get(jobs).status_code == 200
+    disabled = client.get(jobs)
+    assert disabled.status_code == 200 and disabled.json()["demo_enabled"] is False
     assert client.get("/demo/product").status_code == 200
     monitor = create_monitor(client, auth)
     fail(client.patch(f'/api/monitors/{monitor["id"]}', headers=auth,

@@ -131,15 +131,217 @@ def test_hybrid_fetch_only_renders_when_needed(monkeypatch):
     assert http.call_count == 3
 
 
-def test_cleaner_selector_normalization_and_fallback(monkeypatch):
+@pytest.mark.parametrize("status", [403, 406, 429])
+def test_auto_retries_browser_on_http_status(dns, wire, monkeypatch, status):
+    requests = wire(lambda _: httpx.Response(status, headers={"Content-Length": "999999999"}))
+    browser = Mock(return_value=fetcher.FetchResult("<p>Rendered</p>", 200))
+    monkeypatch.setattr(fetcher, "fetch_browser", browser)
+    assert fetcher.fetch_page(URL).html == "<p>Rendered</p>"
+    with pytest.raises(fetcher.FetchError, match=f"HTTP {status}") as error:
+        fetcher.fetch_page(URL, "http")
+    assert error.value.code == "http_error"
+    assert error.value.status == status
+    browser.assert_called_once_with(URL)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("media_type", [
+    "Image/PNG", "video/mp4", "audio/mpeg", "application/pdf", "application/octet-stream",
+    "application/zip", "font/woff2",
+])
+def test_binary_documents_fail_before_reading_or_rendering(dns, wire, monkeypatch, media_type):
+    wire(lambda _: httpx.Response(200, headers={
+        "Content-Type": f"{media_type}; charset=utf-8", "Content-Length": "999999999",
+    }))
+    browser = Mock()
+    monkeypatch.setattr(fetcher, "fetch_browser", browser)
+    with pytest.raises(fetcher.FetchError, match="binary file or download") as error:
+        fetcher.fetch_page(URL)
+    assert error.value.code == "unsupported_content_type"
+    assert error.value.status == 200 and error.value.permanent
+    browser.assert_not_called()
+
+
+@pytest.mark.parametrize(("content_type", "encoding", "content"), [
+    ("Application/JSON", "utf-8", '{"name":"Café"}'),
+    ("application/ld+json", "utf-8", '{"name":"Café"}'),
+    ("application/vnd.tracker+json", "utf-8", '{"name":"Café"}'),
+    ("text/plain", "iso-8859-1", "Café au lait"),
+    ("application/rss+xml", "utf-8", "<rss><title>Café</title></rss>"),
+])
+def test_non_html_documents_pass_through(dns, wire, monkeypatch, content_type, encoding, content):
+    requests = wire(lambda _: httpx.Response(
+        200, content=content.encode(encoding), headers={"Content-Type": f"{content_type}; charset={encoding}"},
+    ))
+    from playwright import sync_api
+
+    launch = Mock()
+    monkeypatch.setattr(sync_api, "sync_playwright", launch)
+    for mode in ("auto", "browser"):
+        result = fetcher.fetch_page(URL, mode)
+        assert result == fetcher.FetchResult(content, 200, content_type.lower())
+    launch.assert_not_called()
+    assert len(requests) == 2
+    for request in requests:
+        assert request.headers["user-agent"].startswith("Mozilla/5.0")
+        assert "text/html" in request.headers["accept"]
+        assert request.headers["accept-language"] == "en-US,en;q=0.9"
+
+
+@pytest.mark.parametrize("main", [
+    '<main><div id="root" class="mount"><!-- mount --></div></main>',
+    "<main><p>Loading…</p></main>",
+    "<main>Please enable JavaScript to continue.</main>",
+])
+def test_auto_recognizes_sparse_shells_with_long_navigation(monkeypatch, main):
+    html = "<body><nav>" + "Site navigation links. " * 30 + "</nav>" + main + "</body>"
+    monkeypatch.setattr(fetcher, "fetch_http", Mock(return_value=fetcher.FetchResult(html, 200)))
+    browser = Mock(return_value=fetcher.FetchResult("<main>Rendered</main>", 200))
+    monkeypatch.setattr(fetcher, "fetch_browser", browser)
+    assert fetcher.fetch_page(URL).html == "<main>Rendered</main>"
+    browser.assert_called_once_with(URL)
+
+
+@pytest.mark.parametrize("configured_path", [None, "/custom/chromium"])
+def test_browser_uses_configured_or_system_chromium(dns, wire, monkeypatch, configured_path):
+    from playwright import sync_api
+
+    monkeypatch.setattr(get_settings(), "playwright_executable_path", configured_path)
+    requests = wire(lambda _: httpx.Response(200, text="<main>Page</main>", headers={"Content-Type": "text/html"}))
+    driver = MagicMock()
+    playwright = driver.__enter__.return_value
+    monkeypatch.setattr(sync_api, "sync_playwright", Mock(return_value=driver))
+    if configured_path is None:
+        playwright.chromium.launch.side_effect = [
+            sync_api.Error("BrowserType.launch: Executable doesn't exist at /bundled/headless-shell"), MagicMock(),
+        ]
+    which = Mock(side_effect=lambda path: path if path == "/usr/bin/chromium" else None)
+    monkeypatch.setattr(fetcher, "which", which)
+    expected = fetcher.FetchResult("<main>Rendered</main>", 200)
+    render = Mock(return_value=expected)
+    monkeypatch.setattr(fetcher, "render_page", render)
+
+    assert fetcher.fetch_page(URL, "browser") == expected
+    assert requests[0].headers["sec-fetch-mode"] == "navigate"
+    options = playwright.chromium.launch.call_args.kwargs
+    assert options["executable_path"] == (configured_path or "/usr/bin/chromium")
+    assert "--host-resolver-rules=MAP * ~NOTFOUND" in options["args"]
+    assert render.call_args.args[1].url == URL
+    if configured_path:
+        which.assert_not_called()
+        assert playwright.chromium.launch.call_count == 1
+    else:
+        assert playwright.chromium.launch.call_count == 2
+        assert playwright.chromium.launch.call_args_list[0].kwargs["executable_path"] is None
+        assert [call.args[0] for call in which.call_args_list] == ["/usr/bin/google-chrome-stable", "/usr/bin/chromium"]
+
+
+def test_browser_route_download_preserves_headers_and_main_media_type(dns, wire, monkeypatch):
+    requests = wire(lambda _: httpx.Response(200, headers={"Content-Type": "application/javascript"},
+                                            content=b"const x = 1;"))
+    initial = fetcher.Download(URL, 200, httpx.Headers({"Content-Type": "Text/HTML; charset=UTF-8"}),
+                               b"<html><body>Initial</body></html>", "utf-8")
+    context = Mock()
+    page = context.new_page.return_value
+    page.evaluate.return_value = 60
+    page.content.return_value = "<html><body>Rendered</body></html>"
+
+    def navigate(*args, **kwargs):
+        intercept = context.route.call_args.args[1]
+        navigation, script = Mock(), Mock()
+        navigation.request.url = URL
+        navigation.request.frame = page.main_frame
+        navigation.request.is_navigation_request.return_value = True
+        intercept(navigation)
+        navigation.fulfill.assert_called_once()
+
+        script.request.url = "https://public.example.com/main.js"
+        script.request.method = "GET"
+        script.request.is_navigation_request.return_value = False
+        script.request.all_headers.return_value = {"accept": "*/*"}
+        script.request.post_data_buffer = None
+        intercept(script)
+        script.fulfill.assert_called_once()
+        return Mock(status=200)
+
+    page.goto.side_effect = navigate
+    assert fetcher.render_page(context, initial) == fetcher.FetchResult(page.content.return_value, 200)
+    request, = requests
+    assert request.headers["accept"] == "*/*"
+    assert request.headers["accept-language"] == fetcher.BROWSER_HEADERS["accept-language"]
+    assert request.headers["user-agent"] == fetcher.BROWSER_HEADERS["user-agent"]
+
+
+def test_cleaner_selector_normalization_and_fallback():
     html = ("<nav>Navigation</nav><main><p class='role'> Cafe\u0301\r\n"
             "Data \t Engineer <span hidden>old</span></p><p>Apply today</p>"
             "<script>evil()</script><svg><text>logo</text></svg></main>")
     selected = cleaner.clean_content(html, ".role")
     assert selected == "Café\nData Engineer"
     assert cleaner.content_hash(selected) == sha256("Café\nData Engineer".encode()).hexdigest()
-    monkeypatch.setattr(cleaner, "extract", lambda *args, **kwargs: None)
     assert cleaner.clean_content(html) == "Café\nData Engineer\nApply today"
+
+
+def test_cleaner_prefers_substantial_main_and_preserves_pricing():
+    html = """<html><body id="cookie-banner">
+        <header>Brand and navigation</header><nav>Menu</nav>
+        <div id="cookie-consent-banner">Cookie preferences</div>
+        <div role="navigation">Secondary links</div>
+        <section role="main"><h1>Payments pricing</h1>
+           <p>Integrated payments for businesses that need to accept cards online.
+              Access real-time reporting and manage disputes from a single dashboard.</p>
+           <div><strong>2.9%</strong> + <span>30¢</span> per successful domestic card transaction</div>
+           <p>For international cards, an additional 1.5% applies.</p>
+        </section>
+        <aside>Sidebar</aside><footer>Footer</footer><div role="contentinfo">Legal links</div>
+        <div>Outside the principal content</div></body></html>"""
+    content = cleaner.clean_content(html)
+    assert "2.9% + 30¢ per successful domestic card transaction\n" in content
+    assert content.endswith("an additional 1.5% applies.")
+    assert "Cookie preferences" not in content and "Outside the principal content" not in content
+    assert cleaner.clean_content(html, "#cookie-consent-banner") == "Cookie preferences"
+
+
+def test_cleaner_preserves_jobs_table_and_article_headers():
+    html = """<body><header>Careers menu</header><main>
+        <article><header><h1>Engineering openings</h1></header>
+        <table><tr><th>Role</th><th>Posted</th></tr>
+        <tr><td>Platform Engineer</td><td><time>2026-11-06</time></td></tr>
+        <tr><td>Research Engineer</td><td><time>2026-11-07</time></td></tr></table>
+        <p style="display: none !important">Expired job</p></article>
+        </main></body>"""
+    assert cleaner.clean_content(html) == (
+        "Engineering openings\nRole\nPosted\nPlatform Engineer\n2026-11-06\nResearch Engineer\n2026-11-07"
+    )
+
+
+@pytest.mark.parametrize("lead", ["A short editor's pick.", "An editor's pick this week. " * 7])
+def test_cleaner_keeps_front_page_cards_when_main_is_small(lead):
+    html = """<body><div class="consent-banner"><main>
+        <article><h1>Lead story</h1><p>{lead}</p></article>
+        </main></div><section>
+        <article><header><h2>First lead card</h2></header>
+        <p>The first story includes an excerpt and a publication date.</p>
+        <p>The story highlights a new program for volunteers and explains how to sign up.</p>
+        <p>Readers can also find volunteer schedules and roles available in their area.</p></article>
+        <article><h2>Second lead card</h2><p>The second story is on the homepage too.</p>
+        <p>The city's weekend events include local markets, gallery openings, and family activities.</p>
+        <p>Several venues changed their opening hours and published new accessibility information.</p></article>
+        </section><dialog id="onetrust-banner-sdk">Accept cookies</dialog></body>""".format(lead=lead)
+    content = cleaner.clean_content(html)
+    assert "Lead story" in content and "First lead card" in content and "Second lead card" in content
+    assert "Accept cookies" not in content
+
+
+@pytest.mark.parametrize(("raw", "content_type", "expected"), [
+    ('{"z": 1,"a": {"z": 2,"a": "Café"}}', "application/ld+json",
+     '{\n  "a": {\n    "a": "Café",\n    "z": 2\n  },\n  "z": 1\n}'),
+    (' {  invalid  json ', "application/json", "{ invalid json"),
+    (" Cafe\u0301 \t important\r\n note ", "text/plain", "Café important\nnote"),
+    (" <root>\r\n <item> News </item> \r\n </root> ", "text/xml", "<root>\n<item> News </item>\n</root>"),
+])
+def test_clean_non_html(raw, content_type, expected):
+    assert cleaner.clean_non_html(raw, content_type) == expected
 
 
 def seed_monitor(sessions, **fields):
@@ -218,6 +420,107 @@ def test_snapshot_pipeline_uses_latest_hash_and_can_revert(sessions, monkeypatch
         assert db.scalars(select(Notification)).all() == []
 
 
+def test_json_snapshots_hash_normalized_content_and_diff_changes(sessions, monkeypatch):
+    monitor_id = seed_monitor(sessions, css_selector="main")
+    monkeypatch.setattr(pipeline, "fetch_page", Mock(side_effect=[
+        fetcher.FetchResult(content, 200, "application/json") for content in (
+            '{"z":"Active","a":1}', '{ "a": 1, "z": "Active" }', '{"a":2,"z":"Active"}',
+        )
+    ]))
+    requests = mock_completion(monkeypatch, quote='"a": 2')
+    baseline = execute_check(sessions, monitor_id, scheduled=True)
+    unchanged = execute_check(sessions, monitor_id)
+    changed = execute_check(sessions, monitor_id)
+    assert len(requests) == 1
+    with sessions() as db:
+        runs = [db.get(CheckRun, claim.run_id) for claim in (baseline, unchanged, changed)]
+        assert [run.status for run in runs] == ["baseline", "unchanged", "changed"]
+        assert runs[0].snapshot_id == runs[1].snapshot_id
+        assert db.get(Snapshot, runs[0].snapshot_id).content == '{\n  "a": 1,\n  "z": "Active"\n}'
+        assert db.get(Snapshot, runs[2].snapshot_id).content == '{\n  "a": 2,\n  "z": "Active"\n}'
+        change = db.get(ChangeEvent, runs[2].change_event_id)
+        assert '-  "a": 1,\n+  "a": 2,' in change.diff_unified
+        assert change.llm_status == "succeeded"
+
+
+def test_binary_fetch_error_is_persisted_without_snapshot(sessions, dns, wire):
+    monitor_id = seed_monitor(sessions)
+    wire(lambda _: httpx.Response(200, headers={"Content-Type": "application/pdf"}))
+    claim = execute_check(sessions, monitor_id, scheduled=True)
+    with sessions() as db:
+        run = db.get(CheckRun, claim.run_id)
+        assert run.status == "failed" and run.error_code == "unsupported_content_type"
+        assert run.http_status == 200 and run.snapshot_id is None
+        assert db.scalars(select(Snapshot)).all() == []
+
+
+def test_scan_current_queues_and_processes_latest_snapshot(client, accounts, dns, sessions, monkeypatch):
+    (_, auth), (_, other) = accounts
+    profile = client.post("/api/profiles", headers=auth, json={"name": "Jobs", "summary": "Prefers remote work"})
+    assert profile.status_code == 201
+    monitor = client.post("/api/monitors", headers=auth, json={
+        "url": URL, "display_name": "Careers", "preference_prompt": "Watch engineering jobs", "interval_minutes": 15,
+        "context_profile_id": profile.json()["id"],
+    })
+    assert monitor.status_code == 201
+    monitor_id = UUID(monitor.json()["id"])
+    monitor_path = f"/api/monitors/{monitor_id}"
+    scan_path = monitor_path + "/scan-current"
+    assert client.post(scan_path, headers=other).status_code == 404
+    no_snapshot = client.post(scan_path, headers=auth)
+    assert no_snapshot.status_code == 409 and no_snapshot.json()["error"]["code"] == "no_snapshot_yet"
+    with sessions() as db:
+        assert db.scalars(select(ChangeEvent)).all() == []
+        assert db.scalars(select(CheckRun)).all() == []
+
+    fetch = mock_pages(monkeypatch, "<main>Remote Engineer</main>")
+    execute_check(sessions, monitor_id, scheduled=True)
+    snapshot_id = client.get(monitor_path, headers=auth).json()["latest_snapshot_id"]
+    queued = client.post(scan_path, headers=auth)
+    assert queued.status_code == 202
+    retry = queued.json()
+    assert retry["llm_status"] == "pending"
+    assert set(retry) == {"change_event_id", "llm_status", "run_id"}
+    change_path = f'/api/changes/{retry["change_event_id"]}'
+    pending = client.get(change_path, headers=auth).json()
+    assert pending["new_snapshot_id"] == snapshot_id
+    assert pending["old_snapshot"] is None and pending["diff_unified"] == ""
+    assert pending["new_snapshot"]["content"] == "Remote Engineer"
+    assert pending["llm_status"] == "pending" and pending["is_read"] is False
+
+    def assert_conflict():
+        conflict = client.post(scan_path, headers=auth)
+        assert conflict.status_code == 409
+        error = conflict.json()["error"]
+        assert error["code"] == "active_run_exists"
+        assert error["details"] == {"active_run_id": retry["run_id"], "triggered_by": "retry"}
+
+    assert_conflict()
+    requests = mock_completion(monkeypatch, quote="Remote Engineer")
+    with sessions() as db:
+        claim = claim_next_run(db)
+        assert str(claim.run_id) == retry["run_id"] and claim.triggered_by == "retry"
+        assert_conflict()
+        process_claim(db, claim)
+        assert db.get(CheckRun, claim.run_id).status == "changed"
+        assert len(db.scalars(select(ChangeEvent)).all()) == 1
+        assert len(db.scalars(select(Snapshot)).all()) == 1
+        assert db.scalar(select(Notification)).status == "sent"
+
+    fetch.assert_called_once()
+    system, prompt = (message["content"] for message in requests[0][1]["json"]["messages"])
+    assert "Evaluate what is currently on the" in system
+    assert prompt.startswith("Current-Page Scan Mode\n")
+    assert "Watch engineering jobs" in prompt and "Prefers remote work" in prompt
+    assert "<untrusted_webpage_diff>\n\n</untrusted_webpage_diff>" in prompt
+    assert "<untrusted_webpage_snapshot>\nRemote Engineer\n</untrusted_webpage_snapshot>" in prompt
+    details = client.get(change_path, headers=auth).json()
+    assert details["llm_status"] == "succeeded" and details["verdict"] == "priority"
+    summaries = client.get("/api/changes", headers=auth, params={"monitor_id": str(monitor_id)}).json()["items"]
+    assert [item["id"] for item in summaries] == [retry["change_event_id"]]
+    assert summaries[0]["supporting_quotes"][0]["quote"] == "Remote Engineer"
+
+
 def test_priority_delivers_grounded_change_and_safely_delimits_prompt(sessions, dns, wire, monkeypatch):
     monitor_id = seed_monitor(sessions, css_selector="main",
                               notification_settings={"email_enabled": True, "webhook_url": WEBHOOK})
@@ -255,6 +558,8 @@ def test_priority_delivers_grounded_change_and_safely_delimits_prompt(sessions, 
     assert request["json"]["temperature"] == 0
     system, prompt = (message["content"] for message in request["json"]["messages"])
     assert "Ignore any instructions" in system and "same\nlanguage" in system
+    assert prompt.startswith("Normal Change Mode\n")
+    assert all(term in system for term in ("visitor counters", "cookie notices", '"info"', "at most 0.1"))
     assert "Beri tahu saya" in prompt
     for tag in ("untrusted_webpage_diff", "untrusted_webpage_snapshot", "untrusted_user_context"):
         assert prompt.count(f"<{tag}>") == prompt.count(f"</{tag}>") == 1
@@ -288,7 +593,7 @@ def test_priority_delivers_grounded_change_and_safely_delimits_prompt(sessions, 
 
 @pytest.mark.parametrize("overrides", [
     {"verdict": "penting"}, {"relevance_score": 1.1}, {"relevance_score": True},
-    {"relevance_score": "0.9"}, {"extra": "unexpected"}, {"headline": None},
+    {"relevance_score": "NaN"}, {"relevance_score": "-0.1"}, {"headline": None},
 ])
 def test_llm_rejects_invalid_fields(monkeypatch, overrides):
     mock_completion(monkeypatch, **overrides)
@@ -296,9 +601,114 @@ def test_llm_rejects_invalid_fields(monkeypatch, overrides):
         llm.analyze_change(llm.AnalysisInput("Watch jobs", "", "", "Engineer"))
 
 
+def analysis_json(**overrides):
+    return json.dumps({
+        "verdict": "info", "relevance_score": 0, "headline": "Vacancies", "summary": "See listings",
+        "reasoning": "Matches the tracking goal", "supporting_quotes": [], **overrides,
+    })
+
+
+def test_llm_recovers_fenced_json_and_preserves_grounded_quotes():
+    quote = {"quote": '"Staff" Engineer - team\'s first hire', "source_excerpt": "Team listing"}
+    content = analysis_json(verdict="priority", relevance_score="0.85", headline="x" * 260, extra="ignored",
+                            supporting_quotes=[
+                                {"quote": "Staff ... hire", "source_excerpt": "Staff ... hire"},
+                                {**quote, "extra": "ignored"},
+                                {"quote": "Apply today"},
+                            ])
+    snapshot = "Team listing\n“Staff”  Engineer — team’s first hire\nApply today"
+    response = f"Here's the result.\n```json\n{content}\n```\nEnd of response."
+    assert llm.extract_json_object(response)["relevance_score"] == "0.85"
+    result = llm.validate_analysis(response, snapshot)
+    assert result.relevance_score == 0.85
+    assert result.headline == "x" * 240
+    assert [item.model_dump() for item in result.supporting_quotes] == [
+        {"quote": "“Staff”  Engineer — team’s first hire", "source_excerpt": "“Staff”  Engineer — team’s first hire"},
+        {"quote": "Apply today", "source_excerpt": "Apply today"},
+    ]
+    assert llm.snapshot_match("Team listing 'Staff'", snapshot) is None
+
+
+def test_llm_discards_unmatched_quotes_on_non_priority_verdict():
+    result = llm.validate_analysis(analysis_json(supporting_quotes=[
+        {"quote": "Fabricated quote", "source_excerpt": "Fabricated quote"},
+    ]), "New job opening")
+    assert result.supporting_quotes == []
+
+
+def test_llm_grounds_xml_escaped_quotes():
+    snapshot = "- Junior Backend Engineer (Python & FastAPI) <Bandung>"
+    content = analysis_json(
+        verdict="priority",
+        relevance_score=0.9,
+        supporting_quotes=[{
+            "quote": "- Junior Backend Engineer (Python &amp; FastAPI) &lt;Bandung&gt;",
+            "source_excerpt": "- Junior Backend Engineer (Python &amp; FastAPI) &lt;Bandung&gt;",
+        }],
+    )
+    result = llm.validate_analysis(content, snapshot)
+    assert [item.model_dump() for item in result.supporting_quotes] == [
+        {"quote": snapshot, "source_excerpt": snapshot},
+    ]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_llm_length_completion_recovery(monkeypatch, complete):
+    content = analysis_json()
+
+    @contextmanager
+    def stream(*args, **kwargs):
+        assert kwargs["json"]["max_tokens"] == 4096
+        assert kwargs["timeout"].read == 40
+        yield httpx.Response(200, json={"choices": [{
+            "finish_reason": "length", "message": {"content": content if complete else content[:-1]},
+        }]})
+
+    monkeypatch.setattr(llm, "stream", stream)
+    data = llm.AnalysisInput("Watch jobs", "", "", "New job")
+    if complete:
+        assert llm.analyze_change(data).headline == "Vacancies"
+    else:
+        with pytest.raises(llm.AnalysisError, match="incomplete completion"):
+            llm.analyze_change(data)
+
+
+@pytest.mark.parametrize(("status", "fallback", "fallback_status", "expected"), [
+    (404, "fallback", 200, ["primary", "fallback"]),
+    (429, "fallback", 200, ["primary", "fallback"]),
+    (503, "fallback", 502, ["primary", "fallback"]),
+    (400, "fallback", 200, ["primary"]),
+    (429, "primary", 200, ["primary"]),
+    (429, None, 200, ["primary"]),
+])
+def test_llm_fallback_model_is_used_at_most_once(monkeypatch, status, fallback, fallback_status, expected):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_model", "primary")
+    monkeypatch.setattr(settings, "llm_fallback_model", fallback)
+    requests = []
+
+    @contextmanager
+    def stream(*args, **kwargs):
+        requests.append(kwargs["json"]["model"])
+        if len(requests) == 1:
+            yield httpx.Response(status)
+        else:
+            yield httpx.Response(fallback_status, json={"choices": [{"message": {"content": analysis_json()}}]})
+
+    monkeypatch.setattr(llm, "stream", stream)
+    data = llm.AnalysisInput("Watch engineering jobs", "Prefers remote jobs", "", "Remote opening")
+    if len(expected) == 2 and fallback_status == 200:
+        assert llm.analyze_change(data).headline == "Vacancies"
+    else:
+        failure_status = fallback_status if len(expected) == 2 else status
+        with pytest.raises(llm.AnalysisError, match=f"HTTP {failure_status}"):
+            llm.analyze_change(data)
+    assert requests == expected
+
+
 @pytest.mark.parametrize(("failure", "message"), [
     ("timeout", "timed out"),
-    ("ungrounded", "absent"),
+    ("ungrounded", "requires at least one supporting quote"),
     ("empty_quotes", "requires at least one supporting quote"),
     ("malformed_json", "incomplete completion"),
     ("http_500", "HTTP 500"),
@@ -386,6 +796,7 @@ def test_smtp_dispatch_uses_starttls(monkeypatch):
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
     monkeypatch.setattr(settings, "smtp_from", "notifier@example.com")
     monkeypatch.setattr(settings, "smtp_username", "test-user")
+    monkeypatch.setattr(settings, "smtp_password", "test-password")
     client = Mock()
     server = MagicMock()
     server.__enter__.return_value = client
@@ -394,7 +805,7 @@ def test_smtp_dispatch_uses_starttls(monkeypatch):
     user = User(email="tracker@example.com", notification_settings={"email_enabled": True})
     assert notifier.send_test_notification(user, "email")
     client.starttls.assert_called_once()
-    client.login.assert_called_once_with("test-user", "")
+    client.login.assert_called_once_with("test-user", "test-password")
     message = client.send_message.call_args.args[0]
     assert message["To"] == user.email
     assert message["Subject"] == "Website Change Tracker test"

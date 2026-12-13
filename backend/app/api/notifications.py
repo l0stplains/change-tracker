@@ -13,7 +13,7 @@ from app.schemas import (
     Notification as NotificationView, NotificationSettings, NotificationSettingsPatch, Page,
     QueuedNotification, ReadPatch, ReadResult, TestNotification, UnreadCount,
 )
-from app.services.notifier import channel_configured, send_test_notification
+from app.services.notifier import channel_configured, email_provider_configured, send_test_notification
 
 router = APIRouter(tags=["notifications"])
 
@@ -44,9 +44,15 @@ def mark_read(notification_id: UUID, payload: ReadPatch, db: DB, user: CurrentUs
     return ReadResult(id=notification.id, is_read=notification.is_read)
 
 
+def notification_settings_view(preferences: dict) -> NotificationSettings:
+    return NotificationSettings.model_validate({
+        **preferences, "email_provider_configured": email_provider_configured(),
+    })
+
+
 @router.get("/settings/notifications")
 def get_settings_view(user: CurrentUser) -> NotificationSettings:
-    return NotificationSettings.model_validate(user.notification_settings)
+    return notification_settings_view(user.notification_settings)
 
 
 @router.patch("/settings/notifications")
@@ -57,8 +63,8 @@ def patch_settings(payload: NotificationSettingsPatch, db: DB, user: CurrentUser
     if db.get_bind().dialect.name == "sqlite":
         db.execute(update(User).where(User.id == user.id).values(notification_settings=User.notification_settings))
     db.refresh(user, attribute_names=["notification_settings"], with_for_update=True)
-    settings = NotificationSettings.model_validate({**user.notification_settings, **updates})
-    user.notification_settings = settings.model_dump()
+    settings = notification_settings_view({**user.notification_settings, **updates})
+    user.notification_settings = settings.model_dump(exclude={"email_provider_configured"})
     commit(db)
     return settings
 
