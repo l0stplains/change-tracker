@@ -42,7 +42,7 @@ Uses any OpenAI-compatible Chat Completions API. Update `.env` to switch provide
 
 | Provider | `LLM_BASE_URL` | `LLM_MODEL` |
 | --- | --- | --- |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash` |
 
 See [.env.example](.env.example) for database, email, webhook, and worker options.
