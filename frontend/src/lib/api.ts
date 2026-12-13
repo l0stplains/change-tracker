@@ -23,6 +23,7 @@ import type {
   ProfilePatchPayload,
   QueuedRunResponse,
   ReadResult,
+  SnapshotContent,
   SnapshotSummary,
   TokenResponse,
   UpdatedCountResponse,
@@ -30,6 +31,7 @@ import type {
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "wct_access_token";
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 export class ApiError extends Error {
   status: number;
@@ -83,10 +85,18 @@ interface RequestOptions {
   formData?: FormData;
   auth?: boolean;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, formData, auth = true, signal } = options;
+  const {
+    method = "GET",
+    body,
+    formData,
+    auth = true,
+    signal,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  } = options;
   const headers: Record<string, string> = {};
 
   if (auth) {
@@ -104,15 +114,45 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     fetchBody = JSON.stringify(body);
   }
 
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeoutId: number | undefined;
+
+  const onExternalAbort = () => {
+    controller.abort(signal?.reason);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  if (timeoutMs > 0) {
+    timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
       method,
       headers,
       body: fetchBody,
-      signal,
+      signal: controller.signal,
     });
   } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        408,
+        "request_timeout",
+        "The server took too long to respond. Please try again."
+      );
+    }
     if (err instanceof DOMException && err.name === "AbortError") {
       throw err;
     }
@@ -121,6 +161,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       "network_error",
       "Could not reach the server. Check your connection and try again."
     );
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   if (response.status === 204) {
@@ -140,8 +187,17 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     const envelope =
       parsed && typeof parsed === "object" && "error" in parsed
-        ? (parsed as { error?: { code?: string; message?: string; details?: Record<string, unknown> } }).error
+        ? (
+            parsed as {
+              error?: { code?: string; message?: string; details?: Record<string, unknown> };
+            }
+          ).error
         : null;
+
+    const details =
+      envelope?.details && typeof envelope.details === "object" && !Array.isArray(envelope.details)
+        ? envelope.details
+        : undefined;
 
     const code = envelope?.code || `http_${response.status}`;
     const message =
@@ -154,7 +210,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       onUnauthorizedHandler();
     }
 
-    throw new ApiError(response.status, code, message, envelope?.details);
+    throw new ApiError(response.status, code, message, details);
   }
 
   return parsed as T;
@@ -220,6 +276,7 @@ export const api = {
       return request<CVUploadResponse>(`/profiles/${id}/cv`, {
         method: "PUT",
         formData,
+        timeoutMs: 30_000,
       });
     },
     removeCv(id: string): Promise<ContextProfile> {
@@ -265,6 +322,12 @@ export const api = {
         body: {},
       });
     },
+    scanCurrent(id: string): Promise<AnalysisRetryResponse> {
+      return request<AnalysisRetryResponse>(`/monitors/${id}/scan-current`, {
+        method: "POST",
+        body: {},
+      });
+    },
     listRuns(
       id: string,
       params?: { cursor?: string; limit?: number }
@@ -280,6 +343,9 @@ export const api = {
       return request<PageResponse<SnapshotSummary>>(
         `/monitors/${id}/snapshots${buildQuery({ cursor: params?.cursor, limit: params?.limit ?? 50 })}`
       );
+    },
+    getSnapshot(monitorId: string, snapshotId: string): Promise<SnapshotContent> {
+      return request<SnapshotContent>(`/monitors/${monitorId}/snapshots/${snapshotId}`);
     },
   },
 

@@ -157,14 +157,14 @@ export function AppShell({ children }: AppShellProps) {
 
   return (
     <WatchModalContext.Provider value={contextValue}>
-      <div className="min-h-screen bg-white">
+      <div className="min-h-screen overflow-x-clip bg-white">
         {/* Sticky Consumer Top Navigation Bar (60px) */}
         <header className="sticky top-0 z-30 h-[60px] border-b border-[#E6E8EC] bg-white/95 backdrop-blur">
-          <div className="mx-auto flex h-full max-w-[960px] items-center justify-between gap-3 px-5">
+          <div className="mx-auto flex h-full max-w-[960px] items-center justify-between gap-2 px-4 sm:gap-3 sm:px-5">
             {/* Left: Brand */}
             <Link
               to="/updates"
-              className="inline-flex shrink-0 items-center rounded-lg py-1 focus-visible:outline-2"
+              className="inline-flex min-h-[40px] shrink-0 items-center rounded-lg py-1 focus-visible:outline-2 sm:min-h-0"
             >
               <ProductWordmark />
             </Link>
@@ -199,8 +199,23 @@ export function AppShell({ children }: AppShellProps) {
               ))}
             </nav>
 
-            {/* Right: Quiet Menu Dropdown + ONE Cobalt pill CTA */}
-            <div className="flex shrink-0 items-center gap-2">
+            {/* Right: Quiet Settings icon (desktop) + Account Menu + ONE Cobalt pill CTA */}
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+              <NavLink
+                to="/settings"
+                aria-label="Settings"
+                title="Settings"
+                className={({ isActive }) =>
+                  `hidden h-9 w-9 items-center justify-center rounded-full transition-colors md:inline-flex ${
+                    isActive
+                      ? "bg-[#F6F7F9] text-[#111318]"
+                      : "text-[#525866] hover:bg-[#F6F7F9] hover:text-[#111318]"
+                  }`
+                }
+              >
+                <Settings className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
+              </NavLink>
+
               <div className="relative" ref={menuContainerRef}>
                 <button
                   type="button"
@@ -208,7 +223,7 @@ export function AppShell({ children }: AppShellProps) {
                   aria-haspopup="menu"
                   aria-expanded={menuOpen}
                   aria-label="Account and app menu"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#E6E8EC] bg-white px-2.5 text-[13px] font-semibold text-[#525866] transition-colors hover:border-[#CFD4DC] hover:bg-[#F6F7F9] hover:text-[#111318]"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#E6E8EC] bg-white px-2.5 text-[13px] font-semibold text-[#525866] transition-colors hover:border-[#CFD4DC] hover:bg-[#F6F7F9] hover:text-[#111318] sm:h-9"
                 >
                   <span
                     className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[#F6F7F9] text-[11.5px] font-bold text-[#111318]"
@@ -251,7 +266,7 @@ export function AppShell({ children }: AppShellProps) {
                         to="/settings"
                         role="menuitem"
                         onClick={() => setMenuOpen(false)}
-                        className="flex items-center gap-2.5 px-3.5 py-2 text-[13.5px] font-medium text-[#111318] transition-colors hover:bg-[#F6F7F9]"
+                        className="flex min-h-[40px] items-center gap-2.5 px-3.5 py-2 text-[13.5px] font-medium text-[#111318] transition-colors hover:bg-[#F6F7F9] sm:min-h-0"
                       >
                         <Settings
                           className="h-4 w-4 text-[#717A8C]"
@@ -264,7 +279,7 @@ export function AppShell({ children }: AppShellProps) {
                         to="/demo-lab"
                         role="menuitem"
                         onClick={() => setMenuOpen(false)}
-                        className="flex items-center gap-2.5 px-3.5 py-2 text-[13.5px] font-medium text-[#111318] transition-colors hover:bg-[#F6F7F9]"
+                        className="flex min-h-[40px] items-center gap-2.5 px-3.5 py-2 text-[13.5px] font-medium text-[#111318] transition-colors hover:bg-[#F6F7F9] sm:min-h-0"
                       >
                         <FlaskConical
                           className="h-4 w-4 text-[#717A8C]"
@@ -283,7 +298,7 @@ export function AppShell({ children }: AppShellProps) {
                           setMenuOpen(false);
                           logout();
                         }}
-                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] font-medium text-[#525866] transition-colors hover:bg-[#F6F7F9] hover:text-[#111318]"
+                        className="flex min-h-[40px] w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] font-medium text-[#525866] transition-colors hover:bg-[#F6F7F9] hover:text-[#111318] sm:min-h-0"
                       >
                         <LogOut
                           className="h-4 w-4 text-[#717A8C]"
@@ -301,7 +316,7 @@ export function AppShell({ children }: AppShellProps) {
                 <button
                   type="button"
                   onClick={() => openWatchModal(null)}
-                  className="btn-primary h-9 min-h-[36px] px-3.5 text-[13px] sm:px-4"
+                  className="btn-primary h-10 min-h-[40px] px-3.5 text-[13px] sm:h-9 sm:min-h-[36px] sm:px-4"
                 >
                   <Plus className="h-4 w-4" strokeWidth={2.3} aria-hidden="true" />
                   <span className="hidden sm:inline">Watch a page</span>
@@ -325,7 +340,7 @@ export function AppShell({ children }: AppShellProps) {
               key={to}
               to={to}
               className={({ isActive }) =>
-                `relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5 text-[11.5px] transition-colors ${
+                `relative flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 py-1.5 text-[11.5px] transition-colors ${
                   isActive
                     ? "font-semibold text-[#0055FF]"
                     : "font-medium text-[#717A8C]"

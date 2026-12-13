@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { cleanExcerpt, formatTimestamp } from "../lib/format";
-import type { SnapshotContent } from "../lib/types";
+import type { ChangeSnapshot } from "../lib/types";
 
 interface DiffViewerProps {
   diffUnified: string;
-  oldSnapshot: SnapshotContent | null;
-  newSnapshot: SnapshotContent;
+  oldSnapshot: ChangeSnapshot | null;
+  newSnapshot: ChangeSnapshot;
 }
 
 interface ChangeGroup {

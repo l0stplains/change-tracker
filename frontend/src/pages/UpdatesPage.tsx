@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { CheckCheck, Loader2, Plus, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { runMonitorCheckAndPoll } from "../lib/checkRunner";
+import { pollChangeAnalysis, runMonitorCheckAndPoll } from "../lib/checkRunner";
 import { formatRelativeTime } from "../lib/format";
 import type { ChangeSummary, Monitor } from "../lib/types";
 import { useWatchModal } from "../components/AppShell";
@@ -39,7 +39,7 @@ export function UpdatesPage() {
 
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const [checkingAll, setCheckingAll] = useState(false);
-  const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
+  const [retryingIds, setRetryingIds] = useState<Record<string, string>>({});
 
   const loadMonitors = useCallback(async () => {
     const monRes = await api.monitors.list({ limit: 100 });
@@ -116,11 +116,11 @@ export function UpdatesPage() {
 
   const noMonitorsYet = !initialLoading && monitors.length === 0;
 
-  // Hide the top-bar "+ Watch a page" button on first-use empty state so there's only ONE primary CTA
+  // Hide the top-bar CTA while loading or on the first-use empty state so it never flashes
   useEffect(() => {
-    setHideTopBarCta(noMonitorsYet);
+    setHideTopBarCta(initialLoading || noMonitorsYet);
     return () => setHideTopBarCta(false);
-  }, [noMonitorsYet, setHideTopBarCta]);
+  }, [initialLoading, noMonitorsYet, setHideTopBarCta]);
 
   // Clear highlight param after animation settles
   useEffect(() => {
@@ -210,25 +210,64 @@ export function UpdatesPage() {
     }
   };
 
-  const handleRetryAnalysis = async (changeId: string) => {
-    setRetryingIds((prev) => ({ ...prev, [changeId]: true }));
+  const handleRetryAnalysis = async (item: ChangeSummary) => {
+    setRetryingIds((prev) => ({ ...prev, [item.id]: "Queued..." }));
     try {
-      await api.changes.retryAnalysis(changeId);
+      const queued = await api.changes.retryAnalysis(item.id);
       setChanges((prev) =>
-        prev.map((c) => (c.id === changeId ? { ...c, llm_status: "pending" } : c))
+        prev.map((c) => (c.id === item.id ? { ...c, llm_status: "pending" } : c))
       );
-      notify("Retrying summary. Refreshing shortly…");
-      window.setTimeout(() => {
-        void loadChanges({ silent: true });
-        void refreshUnreadCount();
-      }, 3000);
+
+      const outcome = await pollChangeAnalysis(
+        item.monitor_id,
+        queued.run_id,
+        queued.change_event_id,
+        (status) => {
+          setRetryingIds((prev) => ({ ...prev, [item.id]: status }));
+        }
+      );
+
+      if (outcome.change) {
+        const updated = outcome.change;
+        setChanges((prev) =>
+          prev.map((c) =>
+            c.id === item.id
+              ? {
+                  ...c,
+                  verdict: updated.verdict,
+                  relevance_score: updated.relevance_score,
+                  headline: updated.headline,
+                  summary: updated.summary,
+                  supporting_quotes: updated.supporting_quotes,
+                  llm_status: updated.llm_status,
+                  is_read: updated.is_read,
+                }
+              : c
+          )
+        );
+      } else {
+        await loadChanges({ silent: true });
+      }
+      await refreshUnreadCount();
+
+      if (outcome.timedOut) {
+        notify("Still summarizing in the background. Refresh shortly.");
+      } else if (outcome.change?.llm_status === "failed") {
+        notify("Summary retry failed again. Open the update to view details.", "error");
+      } else {
+        notify("Summary updated.", "success");
+      }
     } catch (err) {
       notify(
         err instanceof ApiError ? err.message : "Could not retry summary right now.",
         "error"
       );
     } finally {
-      setRetryingIds((prev) => ({ ...prev, [changeId]: false }));
+      setRetryingIds((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
     }
   };
 
@@ -252,6 +291,7 @@ export function UpdatesPage() {
     const isFailed = item.llm_status === "failed";
     const isPending = item.llm_status === "pending";
     const isHighlighted = highlightId === item.id;
+    const retryLabel = retryingIds[item.id];
 
     const headline = isFailed
       ? `Change detected on ${item.monitor_name}`
@@ -260,7 +300,7 @@ export function UpdatesPage() {
     const summary = isFailed
       ? "We saved what changed on the page, but couldn't write a summary right now."
       : item.summary ||
-        (isPending ? "Reading the changes against what you're watching for…" : "");
+        (isPending ? "Reading the changes against what you're watching for..." : "");
 
     return (
       <article
@@ -278,14 +318,19 @@ export function UpdatesPage() {
           isHighlighted ? "animate-update-wash" : ""
         }`}
       >
-        {/* 1. Top row: Solid Priority tag + quiet Site Name · 2m ago (NEVER raw IP/host) */}
+        {/* 1. Top row: Solid Priority tag + quiet Site Name · 2m ago (non-orphaning separator) */}
         <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <VerdictBadge verdict={item.verdict} llmStatus={item.llm_status} />
-            <span className="truncate text-[12.5px] font-medium text-[#717A8C]">
-              {item.monitor_name} ·{" "}
-              <time dateTime={item.created_at}>{formatRelativeTime(item.created_at)}</time>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0">
+              <VerdictBadge verdict={item.verdict} llmStatus={item.llm_status} />
             </span>
+            <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-[#717A8C]">
+              <span className="truncate">{item.monitor_name}</span>
+              <span className="shrink-0 whitespace-nowrap">
+                <span aria-hidden="true">· </span>
+                <time dateTime={item.created_at}>{formatRelativeTime(item.created_at)}</time>
+              </span>
+            </div>
           </div>
 
           {!item.is_read && (
@@ -299,9 +344,7 @@ export function UpdatesPage() {
         </h3>
 
         {/* 3. ONE crisp summary line (NO quote box on the feed card) */}
-        {summary && (
-          <p className="mt-1.5 type-body line-clamp-2">{summary}</p>
-        )}
+        {summary && <p className="mt-1.5 type-body line-clamp-2">{summary}</p>}
 
         {/* Inline recovery actions ONLY when summary failed */}
         {isFailed && (
@@ -311,20 +354,20 @@ export function UpdatesPage() {
           >
             <button
               type="button"
-              className="btn-secondary min-h-[34px] px-3.5 py-1.5 text-[12.5px]"
-              disabled={Boolean(retryingIds[item.id])}
-              onClick={() => void handleRetryAnalysis(item.id)}
+              className="btn-secondary min-h-[40px] px-3.5 py-1.5 text-[12.5px] sm:min-h-[34px]"
+              disabled={Boolean(retryLabel)}
+              onClick={() => void handleRetryAnalysis(item)}
             >
-              {retryingIds[item.id] ? (
+              {retryLabel ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.9} />
               )}
-              <span>Retry summary</span>
+              <span>{retryLabel || "Retry summary"}</span>
             </button>
             <Link
               to={`/updates/${item.id}?tab=diff`}
-              className="text-[13px] font-semibold text-[#0055FF] hover:underline"
+              className="inline-flex min-h-[40px] items-center text-[13px] font-semibold text-[#0055FF] hover:underline sm:min-h-0"
             >
               See what changed
             </Link>
@@ -337,6 +380,7 @@ export function UpdatesPage() {
   const renderTier2Row = (item: ChangeSummary) => {
     const headline = item.headline || `Change detected on ${item.monitor_name}`;
     const isHighlighted = highlightId === item.id;
+    const isUnread = !item.is_read;
 
     return (
       <article
@@ -350,21 +394,41 @@ export function UpdatesPage() {
         }}
         tabIndex={0}
         role="link"
-        className={`group -mx-2.5 flex cursor-pointer items-center gap-3 rounded-xl border-b border-[#E6E8EC] px-2.5 py-3.5 transition-colors last:border-b-0 hover:bg-[#F6F7F9] focus-visible:outline-2 ${
+        className={`group -mx-2.5 flex min-h-[48px] cursor-pointer flex-col gap-1 rounded-xl border-b border-[#E6E8EC] px-2.5 py-3 transition-colors last:border-b-0 hover:bg-[#F6F7F9] focus-visible:outline-2 sm:flex-row sm:items-center sm:gap-3 ${
           isHighlighted ? "animate-update-wash" : ""
         }`}
       >
-        <span className="w-[86px] shrink-0">
+        <div className="flex items-center justify-between gap-2 sm:w-[92px] sm:shrink-0">
           <VerdictBadge verdict={item.verdict} llmStatus={item.llm_status} variant="plain" />
-        </span>
+          <time
+            dateTime={item.created_at}
+            className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[#717A8C] tabular-nums sm:hidden"
+          >
+            {formatRelativeTime(item.created_at)}
+          </time>
+        </div>
 
-        <h3 className="min-w-0 flex-1 truncate text-[14px] font-medium text-[#333A45] transition-colors group-hover:text-[#111318]">
-          {headline}
-        </h3>
+        <div className="min-w-0 flex-1">
+          <h3
+            className={`truncate text-[14px] transition-colors group-hover:text-[#111318] ${
+              isUnread ? "font-semibold text-[#111318]" : "font-normal text-[#525866]"
+            }`}
+          >
+            {headline}
+          </h3>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-[#717A8C]">
+            <span className="truncate font-medium">{item.monitor_name}</span>
+            {isUnread && (
+              <span className="shrink-0 whitespace-nowrap font-semibold text-[#111318]">
+                <span aria-hidden="true">· </span>Unread
+              </span>
+            )}
+          </div>
+        </div>
 
         <time
           dateTime={item.created_at}
-          className="shrink-0 text-[12px] font-medium text-[#717A8C] tabular-nums"
+          className="hidden shrink-0 whitespace-nowrap text-[12px] font-medium text-[#717A8C] tabular-nums sm:block"
         >
           {formatRelativeTime(item.created_at)}
         </time>
@@ -374,8 +438,8 @@ export function UpdatesPage() {
 
   return (
     <div className="mx-auto max-w-[660px] px-5 py-8 sm:py-10">
-      {/* Header */}
-      {!noMonitorsYet && (
+      {/* Header: stay hidden until initial load finishes so empty-state never flashes */}
+      {!initialLoading && !noMonitorsYet && (
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <h1 className="type-display">Updates</h1>
@@ -384,40 +448,38 @@ export function UpdatesPage() {
             )}
           </div>
 
-          {!initialLoading && (
-            <div
-              role="tablist"
-              aria-label="Filter updates"
-              className="inline-flex items-center rounded-full bg-[#F6F7F9] p-1"
+          <div
+            role="tablist"
+            aria-label="Filter updates"
+            className="inline-flex items-center rounded-full bg-[#F6F7F9] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "for_you"}
+              onClick={() => setViewMode("for_you")}
+              className={`min-h-[36px] rounded-full px-3.5 py-1.5 text-[13px] font-semibold transition-colors sm:min-h-0 ${
+                viewMode === "for_you"
+                  ? "bg-white text-[#111318] shadow-[0_1px_3px_rgba(17,19,24,0.08)]"
+                  : "text-[#525866] hover:text-[#111318]"
+              }`}
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "for_you"}
-                onClick={() => setViewMode("for_you")}
-                className={`rounded-full px-3.5 py-1.5 text-[13px] font-semibold transition-colors ${
-                  viewMode === "for_you"
-                    ? "bg-white text-[#111318] shadow-[0_1px_3px_rgba(17,19,24,0.08)]"
-                    : "text-[#525866] hover:text-[#111318]"
-                }`}
-              >
-                For you
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "all"}
-                onClick={() => setViewMode("all")}
-                className={`rounded-full px-3.5 py-1.5 text-[13px] font-semibold transition-colors ${
-                  viewMode === "all"
-                    ? "bg-white text-[#111318] shadow-[0_1px_3px_rgba(17,19,24,0.08)]"
-                    : "text-[#525866] hover:text-[#111318]"
-                }`}
-              >
-                All
-              </button>
-            </div>
-          )}
+              For you
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "all"}
+              onClick={() => setViewMode("all")}
+              className={`min-h-[36px] rounded-full px-3.5 py-1.5 text-[13px] font-semibold transition-colors sm:min-h-0 ${
+                viewMode === "all"
+                  ? "bg-white text-[#111318] shadow-[0_1px_3px_rgba(17,19,24,0.08)]"
+                  : "text-[#525866] hover:text-[#111318]"
+              }`}
+            >
+              All
+            </button>
+          </div>
         </header>
       )}
 
@@ -437,7 +499,7 @@ export function UpdatesPage() {
                   else next.delete("monitor_id");
                   setSearchParams(next, { replace: true });
                 }}
-                className="h-8 max-w-[220px] rounded-full border border-[#E6E8EC] bg-white px-3 text-[12.5px] font-medium text-[#525866] transition-colors hover:border-[#CFD4DC] focus:border-[#0055FF] focus:outline-none"
+                className="h-10 max-w-[220px] rounded-full border border-[#E6E8EC] bg-white px-3 text-[12.5px] font-medium text-[#525866] transition-colors hover:border-[#CFD4DC] focus:border-[#0055FF] focus:outline-none sm:h-8"
               >
                 <option value="">All watched pages</option>
                 {monitors.map((m) => (
@@ -452,9 +514,9 @@ export function UpdatesPage() {
           {hasUnread && (
             <button
               type="button"
-              onClick={handleMarkAllRead}
+              onClick={() => void handleMarkAllRead()}
               disabled={markingAllRead}
-              className="btn-ghost min-h-[32px] px-2.5 py-1 text-[12.5px] text-[#717A8C]"
+              className="btn-ghost min-h-[40px] px-2.5 py-1 text-[12.5px] text-[#717A8C] sm:min-h-[32px]"
             >
               {markingAllRead ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />
@@ -476,7 +538,7 @@ export function UpdatesPage() {
           <span>{loadError}</span>
           <button
             type="button"
-            className="btn-secondary min-h-[32px] shrink-0 px-3 py-1 text-[12.5px]"
+            className="btn-secondary min-h-[40px] shrink-0 px-3 py-1 text-[12.5px] sm:min-h-[32px]"
             onClick={() => void loadChanges()}
           >
             Try again
@@ -502,7 +564,7 @@ export function UpdatesPage() {
           <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
             <button
               type="button"
-              className="btn-primary px-5 py-2.5 text-[14px]"
+              className="btn-primary min-h-[44px] px-5 py-2.5 text-[14px] sm:min-h-[38px]"
               onClick={() => openWatchModal(null)}
             >
               <Plus className="h-4 w-4" strokeWidth={2.3} aria-hidden="true" />
@@ -510,7 +572,7 @@ export function UpdatesPage() {
             </button>
             <Link
               to="/demo-lab"
-              className="px-3 py-2 text-[14px] font-semibold text-[#0055FF] hover:underline"
+              className="inline-flex min-h-[40px] items-center px-3 py-2 text-[14px] font-semibold text-[#0055FF] hover:underline sm:min-h-0"
             >
               Try Demo Lab
             </Link>
@@ -527,7 +589,7 @@ export function UpdatesPage() {
             </p>
             <button
               type="button"
-              className="mt-5 text-[13.5px] font-semibold text-[#0055FF] hover:underline"
+              className="mt-5 inline-flex min-h-[40px] items-center text-[13.5px] font-semibold text-[#0055FF] hover:underline sm:min-h-0"
               onClick={() => {
                 setMonitorFilter("");
                 setSearchParams({}, { replace: true });
@@ -547,14 +609,14 @@ export function UpdatesPage() {
             <div className="mt-6">
               <button
                 type="button"
-                className="btn-secondary"
-                onClick={handleCheckAllNow}
+                className="btn-secondary min-h-[42px] sm:min-h-[38px]"
+                onClick={() => void handleCheckAllNow()}
                 disabled={checkingAll}
               >
                 {checkingAll ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
-                    <span>Checking pages…</span>
+                    <span>Checking pages...</span>
                   </>
                 ) : (
                   <>
@@ -588,7 +650,7 @@ export function UpdatesPage() {
                 <button
                   type="button"
                   onClick={() => setViewMode("all")}
-                  className="btn-secondary mt-5"
+                  className="btn-secondary mt-5 min-h-[42px] sm:min-h-[38px]"
                 >
                   See all updates ({tier2Items.length})
                 </button>
@@ -597,7 +659,7 @@ export function UpdatesPage() {
           )}
         </div>
       ) : (
-        /* "All" mode — Clear Two-Tier Hierarchy */
+        /* "All" mode: Clear Two-Tier Hierarchy */
         <div className="mt-7">
           {tier1Items.length > 0 && (
             <section aria-label="Worth a look">
@@ -628,14 +690,14 @@ export function UpdatesPage() {
             <div className="mt-8 flex justify-center">
               <button
                 type="button"
-                className="btn-secondary"
+                className="btn-secondary min-h-[42px] sm:min-h-[38px]"
                 disabled={loadingMore}
                 onClick={() => void loadChanges({ cursor: nextCursor, append: true })}
               >
                 {loadingMore ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
-                    <span>Loading older updates…</span>
+                    <span>Loading older updates...</span>
                   </>
                 ) : (
                   <span>Load older updates</span>

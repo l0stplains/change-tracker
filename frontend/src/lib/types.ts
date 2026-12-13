@@ -75,6 +75,8 @@ export interface Monitor {
   last_checked_at: string | null;
   last_run_status: RunStatus | null;
   last_error_message: string | null;
+  latest_snapshot_id: string | null;
+  latest_snapshot_chars: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -127,6 +129,15 @@ export interface SnapshotSummary {
 
 export interface SnapshotContent {
   id: string;
+  monitor_id: string;
+  version: number;
+  fetched_at: string;
+  content_text: string;
+  content_chars: number;
+}
+
+export interface ChangeSnapshot {
+  id: string;
   version: number;
   content: string;
   fetched_at: string;
@@ -157,8 +168,8 @@ export interface ChangeDetail extends ChangeSummary {
   reasoning: string | null;
   llm_error: string | null;
   diff_unified: string;
-  old_snapshot: SnapshotContent | null;
-  new_snapshot: SnapshotContent;
+  old_snapshot: ChangeSnapshot | null;
+  new_snapshot: ChangeSnapshot;
 }
 
 export interface ReadResult {
@@ -179,6 +190,7 @@ export interface AnalysisRetryResponse {
 export interface NotificationSettings {
   email_enabled: boolean;
   webhook_url: string | null;
+  email_provider_configured: boolean;
 }
 
 export interface NotificationSettingsPatch {
@@ -203,6 +215,7 @@ export interface DemoStateResponse<T = JobsDemoState | ProductDemoState> {
   url: string;
   plain_text_preview: string;
   updated_at: string;
+  demo_enabled: boolean;
 }
 
 export type DemoUpdatePayload =

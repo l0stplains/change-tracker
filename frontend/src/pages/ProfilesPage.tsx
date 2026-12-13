@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatNumber } from "../lib/format";
-import type { ContextProfile } from "../lib/types";
+import type { ContextProfile, Monitor } from "../lib/types";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { SkeletonRows } from "../components/SkeletonRows";
 import { useToast } from "../components/Toast";
@@ -24,6 +24,7 @@ export function ProfilesPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [profiles, setProfiles] = useState<ContextProfile[]>([]);
+  const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -33,6 +34,9 @@ export function ProfilesPage() {
   const [summary, setSummary] = useState("");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [previewExpanded, setPreviewExpanded] = useState(false);
+
+  const [savedPreviewsExpanded, setSavedPreviewsExpanded] = useState<Record<string, boolean>>({});
+  const [assigningKey, setAssigningKey] = useState<Record<string, boolean>>({});
 
   const [nameError, setNameError] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -44,11 +48,15 @@ export function ProfilesPage() {
   const [deletingProfile, setDeletingProfile] = useState<ContextProfile | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
-  const loadProfiles = useCallback(async () => {
+  const loadProfilesAndMonitors = useCallback(async () => {
     setLoadError(null);
     try {
-      const res = await api.profiles.list();
-      setProfiles(res.items);
+      const [profRes, monRes] = await Promise.all([
+        api.profiles.list(),
+        api.monitors.list({ limit: 100 }).catch(() => ({ items: [] as Monitor[], next_cursor: null })),
+      ]);
+      setProfiles(profRes.items);
+      setMonitors(monRes.items);
     } catch (err) {
       setLoadError(err instanceof ApiError ? err.message : "Could not load your profile.");
     } finally {
@@ -57,8 +65,8 @@ export function ProfilesPage() {
   }, []);
 
   useEffect(() => {
-    void loadProfiles();
-  }, [loadProfiles]);
+    void loadProfilesAndMonitors();
+  }, [loadProfilesAndMonitors]);
 
   const openNewEditor = () => {
     setEditingProfile(null);
@@ -243,13 +251,63 @@ export function ProfilesPage() {
     }
   };
 
+  const handleToggleMonitorAssignment = async (profile: ContextProfile, monitor: Monitor) => {
+    const key = `${profile.id}:${monitor.id}`;
+    const isAttached = monitor.context_profile_id === profile.id;
+    const nextProfileId = isAttached ? null : profile.id;
+
+    setAssigningKey((prev) => ({ ...prev, [key]: true }));
+    try {
+      const updated = await api.monitors.update(monitor.id, {
+        context_profile_id: nextProfileId,
+      });
+
+      const nextMonitors = monitors.map((m) => (m.id === updated.id ? updated : m));
+      setMonitors(nextMonitors);
+
+      // Recompute profile monitor counts cleanly from updated monitors list
+      setProfiles((prev) =>
+        prev.map((p) => ({
+          ...p,
+          monitor_count: nextMonitors.filter((m) => m.context_profile_id === p.id).length,
+        }))
+      );
+
+      notify(
+        nextProfileId
+          ? `Applied ${profile.name} to ${monitor.display_name}.`
+          : `Removed ${profile.name} from ${monitor.display_name}.`,
+        "success"
+      );
+    } catch (err) {
+      notify(
+        err instanceof ApiError ? err.message : "Could not update watched page right now.",
+        "error"
+      );
+    } finally {
+      setAssigningKey((prev) => {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deletingProfile) return;
     setDeleteBusy(true);
     try {
-      await api.profiles.delete(deletingProfile.id);
-      setProfiles((prev) => prev.filter((p) => p.id !== deletingProfile.id));
-      if (editingProfile?.id === deletingProfile.id) {
+      const deletedId = deletingProfile.id;
+      await api.profiles.delete(deletedId);
+      setProfiles((prev) => prev.filter((p) => p.id !== deletedId));
+      setMonitors((prev) =>
+        prev.map((m) =>
+          m.context_profile_id === deletedId
+            ? { ...m, context_profile_id: null, context_profile_name: null }
+            : m
+        )
+      );
+      if (editingProfile?.id === deletedId) {
         setEditorOpen(false);
         setEditingProfile(null);
       }
@@ -284,7 +342,7 @@ export function ProfilesPage() {
         {!editorOpen && !loading && profiles.length > 0 && (
           <button
             type="button"
-            className="btn-secondary shrink-0"
+            className="btn-secondary min-h-[42px] shrink-0 sm:min-h-[38px]"
             onClick={openNewEditor}
           >
             <Plus className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
@@ -307,7 +365,7 @@ export function ProfilesPage() {
               type="button"
               onClick={closeEditor}
               aria-label="Close editor"
-              className="rounded-full p-1.5 text-[#717A8C] transition-colors hover:bg-[#EFF1F5] hover:text-[#111318]"
+              className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-[#717A8C] transition-colors hover:bg-[#EFF1F5] hover:text-[#111318] sm:min-h-[32px] sm:min-w-[32px]"
             >
               <X className="h-4 w-4" strokeWidth={2} />
             </button>
@@ -378,7 +436,7 @@ export function ProfilesPage() {
               {uploadingPdfName ? (
                 <div className="flex items-center gap-2.5 rounded-xl bg-[#F6F7F9] px-4 py-4 text-[13.5px] font-medium text-[#525866]">
                   <Loader2 className="h-4 w-4 animate-spin text-[#0055FF]" strokeWidth={2.2} />
-                  <span>Reading text from {uploadingPdfName}…</span>
+                  <span>Reading text from {uploadingPdfName}...</span>
                 </div>
               ) : editingProfile?.has_cv ? (
                 <div className="space-y-3">
@@ -391,7 +449,7 @@ export function ProfilesPage() {
                       <span className="truncate text-[13.5px] font-semibold text-[#111318]">
                         {editingProfile.cv_filename || "CV.pdf"}
                       </span>
-                      <span className="text-[12px] text-[#717A8C]">
+                      <span className="shrink-0 whitespace-nowrap text-[12px] text-[#717A8C]">
                         · {formatNumber(editingProfile.extracted_char_count)} chars
                       </span>
                     </div>
@@ -400,7 +458,7 @@ export function ProfilesPage() {
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="btn-ghost min-h-[30px] px-2.5 py-1 text-[12.5px]"
+                        className="btn-ghost min-h-[36px] px-2.5 py-1 text-[12.5px] sm:min-h-[30px]"
                       >
                         Replace
                       </button>
@@ -408,9 +466,9 @@ export function ProfilesPage() {
                         type="button"
                         onClick={() => void handleRemovePdf()}
                         disabled={removingPdf}
-                        className="btn-ghost min-h-[30px] px-2.5 py-1 text-[12.5px] text-[#D92D20] hover:bg-[#FEF5F5] hover:text-[#D92D20]"
+                        className="btn-ghost min-h-[36px] px-2.5 py-1 text-[12.5px] text-[#D92D20] hover:bg-[#FEF5F5] hover:text-[#D92D20] sm:min-h-[30px]"
                       >
-                        {removingPdf ? "Removing…" : "Remove"}
+                        {removingPdf ? "Removing..." : "Remove"}
                       </button>
                     </div>
                   </div>
@@ -421,7 +479,7 @@ export function ProfilesPage() {
                         type="button"
                         onClick={() => setPreviewExpanded((prev) => !prev)}
                         aria-expanded={previewExpanded}
-                        className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#525866] hover:text-[#111318]"
+                        className="inline-flex min-h-[36px] items-center gap-1.5 text-[12.5px] font-semibold text-[#525866] hover:text-[#111318] sm:min-h-0"
                       >
                         {previewExpanded ? (
                           <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} />
@@ -429,7 +487,9 @@ export function ProfilesPage() {
                           <ChevronRight className="h-3.5 w-3.5" strokeWidth={2} />
                         )}
                         <span>
-                          {previewExpanded ? "Hide extracted text" : "Preview extracted text"}
+                          {previewExpanded
+                            ? "Hide extracted CV text"
+                            : "Preview extracted CV text"}
                         </span>
                       </button>
                       {previewExpanded && (
@@ -452,12 +512,14 @@ export function ProfilesPage() {
                     <span className="truncate text-[13.5px] font-semibold text-[#111318]">
                       {pendingFile.name}
                     </span>
-                    <span className="text-[12px] text-[#717A8C]">Ready to extract on save</span>
+                    <span className="shrink-0 text-[12px] text-[#717A8C]">
+                      Ready to extract on save
+                    </span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setPendingFile(null)}
-                    className="btn-ghost min-h-[30px] px-2.5 py-1 text-[12.5px]"
+                    className="btn-ghost min-h-[36px] px-2.5 py-1 text-[12.5px] sm:min-h-[30px]"
                   >
                     Remove
                   </button>
@@ -466,7 +528,7 @@ export function ProfilesPage() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full items-center gap-3.5 rounded-xl border border-dashed border-[#CFD4DC] bg-[#F6F7F9]/60 px-4 py-4 text-left transition-colors hover:border-[#0055FF] hover:bg-[#F6F7F9]"
+                  className="flex min-h-[56px] w-full items-center gap-3.5 rounded-xl border border-dashed border-[#CFD4DC] bg-[#F6F7F9]/60 px-4 py-4 text-left transition-colors hover:border-[#0055FF] hover:bg-[#F6F7F9]"
                 >
                   <Upload className="h-4 w-4 shrink-0 text-[#525866]" strokeWidth={2} />
                   <div>
@@ -500,7 +562,7 @@ export function ProfilesPage() {
             <div className="flex items-center justify-end gap-2 border-t border-[#E6E8EC] pt-4">
               <button
                 type="button"
-                className="btn-ghost"
+                className="btn-ghost min-h-[40px] sm:min-h-[34px]"
                 onClick={closeEditor}
                 disabled={saving || Boolean(uploadingPdfName)}
               >
@@ -508,7 +570,7 @@ export function ProfilesPage() {
               </button>
               <button
                 type="submit"
-                className="btn-primary"
+                className="btn-primary min-h-[42px] sm:min-h-[38px]"
                 disabled={saving || Boolean(uploadingPdfName)}
               >
                 {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />}
@@ -527,8 +589,8 @@ export function ProfilesPage() {
           <span>{loadError}</span>
           <button
             type="button"
-            className="btn-secondary min-h-[32px] px-3 py-1 text-[12.5px]"
-            onClick={() => void loadProfiles()}
+            className="btn-secondary min-h-[40px] px-3 py-1 text-[12.5px] sm:min-h-[32px]"
+            onClick={() => void loadProfilesAndMonitors()}
           >
             Try again
           </button>
@@ -545,11 +607,15 @@ export function ProfilesPage() {
             No profile set up yet
           </h2>
           <p className="mx-auto mt-2 max-w-sm type-body">
-            Optional — add a short bio or upload your CV.pdf whenever you want updates tailored
-            to your experience.
+            Optional: add a short bio or upload your CV.pdf whenever you want updates tailored to
+            your experience.
           </p>
           <div className="mt-6">
-            <button type="button" className="btn-secondary" onClick={openNewEditor}>
+            <button
+              type="button"
+              className="btn-secondary min-h-[42px] sm:min-h-[38px]"
+              onClick={openNewEditor}
+            >
               <Plus className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
               <span>Create a profile</span>
             </button>
@@ -557,61 +623,155 @@ export function ProfilesPage() {
         </section>
       ) : visibleProfiles.length > 0 ? (
         <div className="mt-7 divide-y divide-[#E6E8EC] border-t border-[#E6E8EC]">
-          {visibleProfiles.map((profile) => (
-            <article key={profile.id} className="py-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <h2 className="text-[16px] font-bold tracking-[-0.015em] text-[#111318]">
-                      {profile.name}
-                    </h2>
-                    <span className="text-[12.5px] font-medium text-[#717A8C]">
-                      Used on {profile.monitor_count}{" "}
-                      {profile.monitor_count === 1 ? "watched page" : "watched pages"}
-                    </span>
-                  </div>
-
-                  {profile.summary && (
-                    <p className="mt-1.5 max-w-[60ch] text-[14px] leading-[1.55] text-[#525866] line-clamp-2">
-                      {profile.summary}
-                    </p>
-                  )}
-
-                  {profile.has_cv && (
-                    <div className="mt-2.5 inline-flex items-center gap-2 rounded-lg bg-[#F6F7F9] px-3 py-1.5 text-[12.5px] font-medium text-[#333A45]">
-                      <FileText
-                        className="h-3.5 w-3.5 shrink-0 text-[#717A8C]"
-                        strokeWidth={1.9}
-                      />
-                      <span>{profile.cv_filename || "CV.pdf"}</span>
-                      <span className="text-[#717A8C]">
-                        · {formatNumber(profile.extracted_char_count)} chars extracted
+          {visibleProfiles.map((profile) => {
+            const isPreviewOpen = Boolean(savedPreviewsExpanded[profile.id]);
+            return (
+              <article key={profile.id} className="py-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <h2 className="text-[16px] font-bold tracking-[-0.015em] text-[#111318]">
+                        {profile.name}
+                      </h2>
+                      <span className="text-[12.5px] font-medium text-[#717A8C]">
+                        Used on {profile.monitor_count}{" "}
+                        {profile.monitor_count === 1 ? "watched page" : "watched pages"}
                       </span>
                     </div>
-                  )}
+
+                    {profile.summary && (
+                      <p className="mt-1.5 max-w-[60ch] text-[14px] leading-[1.55] text-[#525866] line-clamp-2">
+                        {profile.summary}
+                      </p>
+                    )}
+
+                    {profile.has_cv && (
+                      <div className="mt-2.5 space-y-2">
+                        <div className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg bg-[#F6F7F9] px-3 py-1.5 text-[12.5px] font-medium text-[#333A45]">
+                          <FileText
+                            className="h-3.5 w-3.5 shrink-0 text-[#717A8C]"
+                            strokeWidth={1.9}
+                          />
+                          <span className="truncate">{profile.cv_filename || "CV.pdf"}</span>
+                          <span className="shrink-0 whitespace-nowrap text-[#717A8C]">
+                            · {formatNumber(profile.extracted_char_count)} chars extracted
+                          </span>
+                        </div>
+
+                        {profile.extracted_text_preview && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSavedPreviewsExpanded((prev) => ({
+                                  ...prev,
+                                  [profile.id]: !prev[profile.id],
+                                }))
+                              }
+                              aria-expanded={isPreviewOpen}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 text-[12.5px] font-semibold text-[#525866] transition-colors hover:text-[#111318] sm:min-h-0"
+                            >
+                              {isPreviewOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" strokeWidth={2} />
+                              )}
+                              <span>
+                                {isPreviewOpen
+                                  ? "Hide extracted CV text"
+                                  : "Preview extracted CV text"}
+                              </span>
+                            </button>
+
+                            {isPreviewOpen && (
+                              <div className="mt-2 rounded-xl border border-[#E6E8EC] bg-[#F6F7F9] p-4">
+                                <pre className="m-0 max-h-[220px] overflow-y-auto whitespace-pre-wrap break-words font-sans text-[13px] leading-[1.6] text-[#333A45]">
+                                  {profile.extracted_text_preview}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      className="btn-ghost min-h-[40px] px-3 py-1 text-[13px] sm:min-h-[34px]"
+                      onClick={() => void openEditEditor(profile)}
+                    >
+                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[#717A8C] transition-colors hover:bg-[#FEF5F5] hover:text-[#D92D20] sm:h-8 sm:w-8"
+                      aria-label={`Delete ${profile.name}`}
+                      onClick={() => setDeletingProfile(profile)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    className="btn-ghost min-h-[34px] px-3 py-1 text-[13px]"
-                    onClick={() => void openEditEditor(profile)}
-                  >
-                    <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
-                    <span>Edit</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[#717A8C] transition-colors hover:bg-[#FEF5F5] hover:text-[#D92D20]"
-                    aria-label={`Delete ${profile.name}`}
-                    onClick={() => setDeletingProfile(profile)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </article>
-          ))}
+                {/* Apply to watched pages */}
+                {monitors.length > 0 && (
+                  <div className="mt-4 rounded-xl border border-[#E6E8EC] bg-[#F6F7F9]/55 px-4 py-3.5">
+                    <div className="text-[12.5px] font-semibold text-[#525866]">
+                      Apply to watched pages
+                    </div>
+                    <div className="mt-2 divide-y divide-[#E6E8EC]">
+                      {monitors.map((monitor) => {
+                        const attached = monitor.context_profile_id === profile.id;
+                        const busyKey = `${profile.id}:${monitor.id}`;
+                        const busy = Boolean(assigningKey[busyKey]);
+                        const otherProfile =
+                          !attached && monitor.context_profile_name
+                            ? monitor.context_profile_name
+                            : null;
+
+                        return (
+                          <label
+                            key={monitor.id}
+                            className={`flex min-h-[42px] cursor-pointer items-center justify-between gap-3 py-2 sm:min-h-[36px] ${
+                              busy ? "opacity-60" : ""
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={attached}
+                                disabled={busy}
+                                onChange={() =>
+                                  void handleToggleMonitorAssignment(profile, monitor)
+                                }
+                                className="h-4 w-4 shrink-0 rounded accent-[#0055FF]"
+                              />
+                              <span className="truncate text-[13.5px] font-medium text-[#111318]">
+                                {monitor.display_name}
+                              </span>
+                            </span>
+
+                            <span className="shrink-0 text-[12px] text-[#717A8C]">
+                              {busy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />
+                              ) : otherProfile ? (
+                                `Uses ${otherProfile}`
+                              ) : attached ? (
+                                "Applied"
+                              ) : null}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </article>
+            );
+          })}
         </div>
       ) : null}
 

@@ -9,11 +9,16 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { runMonitorCheckAndPoll, type CheckPhase } from "../lib/checkRunner";
-import { verdictLabel } from "../lib/format";
+import {
+  pollChangeAnalysis,
+  runMonitorCheckAndPoll,
+  type CheckPhase,
+} from "../lib/checkRunner";
+import { resolvePublicPageUrl, verdictLabel } from "../lib/format";
 import type {
   ContextProfile,
   DemoStateResponse,
@@ -74,6 +79,12 @@ export function DemoLabPage() {
     jobs: null,
     product: null,
   });
+  const [scanningTarget, setScanningTarget] = useState<
+    Record<"jobs" | "product", string | null>
+  >({
+    jobs: null,
+    product: null,
+  });
   const [results, setResults] = useState<Record<"jobs" | "product", DemoCheckResult | null>>({
     jobs: null,
     product: null,
@@ -92,10 +103,15 @@ export function DemoLabPage() {
       setProductDemo(productRes);
       setMonitors(monRes.items);
       setProfiles(profRes.items);
+      setDemoDisabled(!jobsRes.demo_enabled || !productRes.demo_enabled);
     } catch (err) {
-      setLoadError(
-        err instanceof ApiError ? err.message : "Could not load Demo Lab right now."
-      );
+      if (err instanceof ApiError && err.status === 404) {
+        setDemoDisabled(true);
+      } else {
+        setLoadError(
+          err instanceof ApiError ? err.message : "Could not load Demo Lab right now."
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -115,14 +131,24 @@ export function DemoLabPage() {
     [monitors]
   );
 
+  const refreshMonitor = async (monitorId: string) => {
+    try {
+      const fresh = await api.monitors.get(monitorId);
+      setMonitors((prev) => prev.map((m) => (m.id === fresh.id ? fresh : m)));
+    } catch {
+      // Ignore silent refresh failure
+    }
+  };
+
   const updateJobs = async (
     payload: { preset: "baseline" } | { toggles: Partial<JobsDemoState> }
   ) => {
+    if (demoDisabled) return;
     setMutatingJobs(true);
     try {
       const updated = await api.demo.updateState("jobs", payload);
       setJobsDemo(updated);
-      setDemoDisabled(false);
+      setDemoDisabled(!updated.demo_enabled);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setDemoDisabled(true);
@@ -137,11 +163,12 @@ export function DemoLabPage() {
   const updateProduct = async (
     payload: { preset: "baseline" } | { toggles: Partial<ProductDemoState> }
   ) => {
+    if (demoDisabled) return;
     setMutatingProduct(true);
     try {
       const updated = await api.demo.updateState("product", payload);
       setProductDemo(updated);
-      setDemoDisabled(false);
+      setDemoDisabled(!updated.demo_enabled);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setDemoDisabled(true);
@@ -154,6 +181,7 @@ export function DemoLabPage() {
   };
 
   const handleTrackMock = async (target: "jobs" | "product") => {
+    if (demoDisabled) return;
     const demoState = target === "jobs" ? jobsDemo : productDemo;
     if (!demoState) return;
 
@@ -169,7 +197,7 @@ export function DemoLabPage() {
         fetch_mode: "http",
       });
       setMonitors((prev) => [created, ...prev]);
-      notify(`Now watching ${created.display_name}. Taking first snapshot…`, "success");
+      notify(`Now watching ${created.display_name}. Taking first snapshot...`, "success");
       await handleCheckTarget(target, created);
     } catch (err) {
       notify(
@@ -184,16 +212,32 @@ export function DemoLabPage() {
   };
 
   const handleCheckTarget = async (target: "jobs" | "product", monitorOverride?: Monitor) => {
+    if (demoDisabled) return;
     const mon = monitorOverride ?? (target === "jobs" ? jobsMonitor : productMonitor);
     if (!mon) return;
 
-    setCheckingTarget((prev) => ({ ...prev, [target]: "Fetching page…" }));
+    setCheckingTarget((prev) => ({ ...prev, [target]: "Queued..." }));
     setResults((prev) => ({ ...prev, [target]: null }));
 
     try {
       const outcome = await runMonitorCheckAndPoll(mon.id, (phase) => {
         setCheckingTarget((prev) => ({ ...prev, [target]: phase }));
       });
+
+      await refreshMonitor(mon.id);
+
+      if (outcome.retryConflict) {
+        setResults((prev) => ({
+          ...prev,
+          [target]: {
+            tone: "neutral",
+            message:
+              outcome.conflictMessage ||
+              "A summary scan is already running for this page. Please wait a moment.",
+          },
+        }));
+        return;
+      }
 
       if (outcome.timedOut) {
         setResults((prev) => ({
@@ -211,25 +255,18 @@ export function DemoLabPage() {
 
       if (run.status === "changed" && run.change_event_id) {
         await refreshUnreadCount();
-        let verdict: Verdict | null = null;
-        let llmFailed = false;
-        try {
-          const detail = await api.changes.get(run.change_event_id);
-          verdict = detail.verdict;
-          llmFailed = detail.llm_status === "failed";
-        } catch {
-          // Proceed even if immediate detail lookup fails
-        }
+        const verdict = outcome.changeVerdict ?? null;
+        const llmFailed = outcome.changeLlmStatus === "failed";
 
         setResults((prev) => ({
           ...prev,
           [target]: {
-            tone: "success",
+            tone: llmFailed ? "error" : "success",
             message: llmFailed
-              ? "Change spotted — saved as Unanalyzed."
+              ? "Change spotted, but summary failed. Open update to retry."
               : verdict
-                ? `Change spotted — rated ${verdictLabel(verdict)}.`
-                : "Change spotted and saved.",
+                ? `Change spotted. Rated ${verdictLabel(verdict)}.`
+                : "Change spotted and summarized.",
             changeId: run.change_event_id ?? undefined,
             verdict,
           },
@@ -240,7 +277,7 @@ export function DemoLabPage() {
           [target]: {
             tone: "neutral",
             message:
-              "First snapshot saved. Flip a switch above, then click Check now to see a live update.",
+              "First snapshot saved. Flip a switch below and click Check for updates, or click Scan current page.",
           },
         }));
       } else if (run.status === "unchanged") {
@@ -273,6 +310,84 @@ export function DemoLabPage() {
     }
   };
 
+  const handleScanCurrentTarget = async (target: "jobs" | "product") => {
+    if (demoDisabled) return;
+    const mon = target === "jobs" ? jobsMonitor : productMonitor;
+    if (!mon) return;
+
+    setScanningTarget((prev) => ({ ...prev, [target]: "Scanning..." }));
+    setResults((prev) => ({
+      ...prev,
+      [target]: {
+        tone: "neutral",
+        message: "Scanning current page...",
+      },
+    }));
+
+    try {
+      const started = await api.monitors.scanCurrent(mon.id);
+      const outcome = await pollChangeAnalysis(
+        mon.id,
+        started.run_id,
+        started.change_event_id,
+        (status) => {
+          setScanningTarget((prev) => ({ ...prev, [target]: status }));
+        }
+      );
+
+      await refreshUnreadCount();
+
+      if (outcome.timedOut) {
+        setResults((prev) => ({
+          ...prev,
+          [target]: {
+            tone: "neutral",
+            message: "Still summarizing in the background. Open the update in a moment.",
+            changeId: started.change_event_id,
+          },
+        }));
+        return;
+      }
+
+      if (outcome.change?.llm_status === "failed") {
+        setResults((prev) => ({
+          ...prev,
+          [target]: {
+            tone: "error",
+            message: "Current page scanned, but summary failed. Open update to retry.",
+            changeId: started.change_event_id,
+          },
+        }));
+      } else {
+        const verdict = outcome.change?.verdict ?? null;
+        setResults((prev) => ({
+          ...prev,
+          [target]: {
+            tone: "success",
+            message: verdict
+              ? `Current page scanned. Rated ${verdictLabel(verdict)}.`
+              : "Current page scanned and summarized.",
+            changeId: started.change_event_id,
+            verdict,
+          },
+        }));
+      }
+    } catch (err) {
+      setResults((prev) => ({
+        ...prev,
+        [target]: {
+          tone: "error",
+          message:
+            err instanceof ApiError
+              ? err.message
+              : "Could not scan this sample page right now.",
+        },
+      }));
+    } finally {
+      setScanningTarget((prev) => ({ ...prev, [target]: null }));
+    }
+  };
+
   const renderResultStrip = (result: DemoCheckResult | null) => {
     if (!result) return null;
     return (
@@ -301,7 +416,7 @@ export function DemoLabPage() {
         {result.changeId && (
           <Link
             to={`/updates/${result.changeId}`}
-            className="inline-flex items-center gap-1 font-semibold text-[#0055FF] hover:underline"
+            className="inline-flex min-h-[36px] items-center gap-1 font-semibold text-[#0055FF] hover:underline sm:min-h-0"
           >
             <span>Open update</span>
             <ArrowRight className="h-3.5 w-3.5" strokeWidth={2.2} />
@@ -310,6 +425,14 @@ export function DemoLabPage() {
       </div>
     );
   };
+
+  const jobsBusy =
+    demoDisabled || mutatingJobs || Boolean(checkingTarget.jobs) || Boolean(scanningTarget.jobs);
+  const productBusy =
+    demoDisabled ||
+    mutatingProduct ||
+    Boolean(checkingTarget.product) ||
+    Boolean(scanningTarget.product);
 
   return (
     <div className="mx-auto max-w-[660px] px-5 py-8 sm:py-10">
@@ -324,9 +447,9 @@ export function DemoLabPage() {
       {demoDisabled && (
         <div
           role="alert"
-          className="mt-6 rounded-xl bg-[#F6F7F9] px-4 py-3 text-[13.5px] font-medium text-[#525866]"
+          className="mt-6 rounded-xl border border-[#E6E8EC] bg-[#F6F7F9] px-4 py-3.5 text-[13.5px] leading-[1.55] text-[#525866]"
         >
-          Demo Lab changes are disabled in this environment.
+          Demo Lab is currently disabled (<code className="type-mono text-[12px] text-[#111318]">DEMO_ENABLED=false</code>). Enable it in your server settings to modify or check sample pages.
         </div>
       )}
 
@@ -338,7 +461,7 @@ export function DemoLabPage() {
           <span>{loadError}</span>
           <button
             type="button"
-            className="btn-secondary min-h-[32px] px-3 py-1 text-[12.5px]"
+            className="btn-secondary min-h-[40px] px-3 py-1 text-[12.5px] sm:min-h-[32px]"
             onClick={() => void loadAll()}
           >
             Try again
@@ -367,21 +490,21 @@ export function DemoLabPage() {
                     Career Board
                   </h2>
                   <a
-                    href="/demo/jobs"
+                    href={resolvePublicPageUrl(jobsDemo.url)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="mt-1 inline-flex items-center gap-1 text-[13px] font-medium text-[#717A8C] transition-colors hover:text-[#0055FF]"
+                    className="mt-1 inline-flex min-h-[36px] items-center gap-1 text-[13px] font-medium text-[#717A8C] transition-colors hover:text-[#0055FF] sm:min-h-0"
                   >
                     <span>Open sample page</span>
                     <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={2} />
                   </a>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex flex-wrap shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    className="btn-ghost min-h-[36px] px-3 text-[13px]"
-                    disabled={mutatingJobs}
+                    className="btn-ghost min-h-[40px] px-3 text-[13px] sm:min-h-[36px]"
+                    disabled={jobsBusy}
                     onClick={() => void updateJobs({ preset: "baseline" })}
                   >
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
@@ -389,29 +512,59 @@ export function DemoLabPage() {
                   </button>
 
                   {jobsMonitor ? (
-                    <button
-                      type="button"
-                      className="btn-primary min-h-[36px] min-w-[116px] px-4 py-1.5 text-[13px]"
-                      disabled={Boolean(checkingTarget.jobs)}
-                      onClick={() => void handleCheckTarget("jobs")}
-                    >
-                      {checkingTarget.jobs ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
-                          <span>{checkingTarget.jobs}</span>
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="h-3.5 w-3.5" strokeWidth={2.1} aria-hidden="true" />
-                          <span>Check now</span>
-                        </>
+                    <>
+                      {jobsMonitor.latest_snapshot_id && (
+                        <button
+                          type="button"
+                          className="btn-secondary min-h-[40px] px-3.5 py-1.5 text-[13px] sm:min-h-[36px]"
+                          disabled={jobsBusy}
+                          onClick={() => void handleScanCurrentTarget("jobs")}
+                        >
+                          {scanningTarget.jobs ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
+                              <span>{scanningTarget.jobs}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles
+                                className="h-3.5 w-3.5"
+                                strokeWidth={2}
+                                aria-hidden="true"
+                              />
+                              <span>Scan current page</span>
+                            </>
+                          )}
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        className="btn-primary min-h-[40px] min-w-[132px] px-4 py-1.5 text-[13px] sm:min-h-[36px]"
+                        disabled={jobsBusy}
+                        onClick={() => void handleCheckTarget("jobs")}
+                      >
+                        {checkingTarget.jobs ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
+                            <span>{checkingTarget.jobs}</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw
+                              className="h-3.5 w-3.5"
+                              strokeWidth={2.1}
+                              aria-hidden="true"
+                            />
+                            <span>Check for updates</span>
+                          </>
+                        )}
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"
-                      className="btn-primary min-h-[36px] px-4 py-1.5 text-[13px]"
-                      disabled={trackingTarget === "jobs"}
+                      className="btn-primary min-h-[40px] px-4 py-1.5 text-[13px] sm:min-h-[36px]"
+                      disabled={demoDisabled || trackingTarget === "jobs"}
                       onClick={() => void handleTrackMock("jobs")}
                     >
                       {trackingTarget === "jobs" ? (
@@ -430,7 +583,7 @@ export function DemoLabPage() {
                   [
                     {
                       key: "show_swe_role" as const,
-                      label: 'Add "Software Engineer I" (Remote · Python · 0–1 yr)',
+                      label: 'Add "Software Engineer I" (Remote · Python · 0-1 yr)',
                       hint: "Expected: Priority",
                     },
                     {
@@ -462,11 +615,13 @@ export function DemoLabPage() {
                         role="switch"
                         aria-checked={checked}
                         aria-label={item.label}
-                        disabled={mutatingJobs}
+                        disabled={demoDisabled || mutatingJobs}
                         onClick={() =>
                           void updateJobs({ toggles: { [item.key]: !checked } })
                         }
-                        className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center"
+                        className={`inline-flex min-h-[44px] shrink-0 items-center sm:min-h-[36px] ${
+                          demoDisabled ? "cursor-not-allowed opacity-45" : "cursor-pointer"
+                        }`}
                       >
                         <span
                           className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
@@ -490,7 +645,7 @@ export function DemoLabPage() {
                   type="button"
                   onClick={() => setJobsPreviewOpen((prev) => !prev)}
                   aria-expanded={jobsPreviewOpen}
-                  className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#717A8C] transition-colors hover:text-[#111318]"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 text-[12.5px] font-semibold text-[#717A8C] transition-colors hover:text-[#111318] sm:min-h-0"
                 >
                   {jobsPreviewOpen ? (
                     <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} />
@@ -525,21 +680,21 @@ export function DemoLabPage() {
                     Product Page
                   </h2>
                   <a
-                    href="/demo/product"
+                    href={resolvePublicPageUrl(productDemo.url)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="mt-1 inline-flex items-center gap-1 text-[13px] font-medium text-[#717A8C] transition-colors hover:text-[#0055FF]"
+                    className="mt-1 inline-flex min-h-[36px] items-center gap-1 text-[13px] font-medium text-[#717A8C] transition-colors hover:text-[#0055FF] sm:min-h-0"
                   >
                     <span>Open sample page</span>
                     <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={2} />
                   </a>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex flex-wrap shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    className="btn-ghost min-h-[36px] px-3 text-[13px]"
-                    disabled={mutatingProduct}
+                    className="btn-ghost min-h-[40px] px-3 text-[13px] sm:min-h-[36px]"
+                    disabled={productBusy}
                     onClick={() => void updateProduct({ preset: "baseline" })}
                   >
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
@@ -547,29 +702,59 @@ export function DemoLabPage() {
                   </button>
 
                   {productMonitor ? (
-                    <button
-                      type="button"
-                      className="btn-secondary min-h-[36px] min-w-[116px] px-4 py-1.5 text-[13px]"
-                      disabled={Boolean(checkingTarget.product)}
-                      onClick={() => void handleCheckTarget("product")}
-                    >
-                      {checkingTarget.product ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
-                          <span>{checkingTarget.product}</span>
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
-                          <span>Check now</span>
-                        </>
+                    <>
+                      {productMonitor.latest_snapshot_id && (
+                        <button
+                          type="button"
+                          className="btn-secondary min-h-[40px] px-3.5 py-1.5 text-[13px] sm:min-h-[36px]"
+                          disabled={productBusy}
+                          onClick={() => void handleScanCurrentTarget("product")}
+                        >
+                          {scanningTarget.product ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
+                              <span>{scanningTarget.product}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles
+                                className="h-3.5 w-3.5"
+                                strokeWidth={2}
+                                aria-hidden="true"
+                              />
+                              <span>Scan current page</span>
+                            </>
+                          )}
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        className="btn-secondary min-h-[40px] min-w-[132px] px-4 py-1.5 text-[13px] sm:min-h-[36px]"
+                        disabled={productBusy}
+                        onClick={() => void handleCheckTarget("product")}
+                      >
+                        {checkingTarget.product ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
+                            <span>{checkingTarget.product}</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw
+                              className="h-3.5 w-3.5"
+                              strokeWidth={2}
+                              aria-hidden="true"
+                            />
+                            <span>Check for updates</span>
+                          </>
+                        )}
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"
-                      className="btn-secondary min-h-[36px] px-4 py-1.5 text-[13px]"
-                      disabled={trackingTarget === "product"}
+                      className="btn-secondary min-h-[40px] px-4 py-1.5 text-[13px] sm:min-h-[36px]"
+                      disabled={demoDisabled || trackingTarget === "product"}
                       onClick={() => void handleTrackMock("product")}
                     >
                       {trackingTarget === "product" ? (
@@ -606,11 +791,11 @@ export function DemoLabPage() {
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          disabled={mutatingProduct}
+                          disabled={demoDisabled || mutatingProduct}
                           onClick={() =>
                             void updateProduct({ toggles: { price_tier: opt.value } })
                           }
-                          className={`rounded-full border px-3.5 py-1.5 text-[13px] font-semibold transition-colors ${
+                          className={`min-h-[40px] rounded-full border px-3.5 py-1.5 text-[13px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[34px] ${
                             active
                               ? "border-[#111318] bg-[#111318] text-white"
                               : "border-[#E6E8EC] bg-white text-[#525866] hover:border-[#CFD4DC] hover:text-[#111318]"
@@ -645,11 +830,11 @@ export function DemoLabPage() {
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          disabled={mutatingProduct}
+                          disabled={demoDisabled || mutatingProduct}
                           onClick={() =>
                             void updateProduct({ toggles: { in_stock: opt.value } })
                           }
-                          className={`rounded-full border px-3.5 py-1.5 text-[13px] font-semibold transition-colors ${
+                          className={`min-h-[40px] rounded-full border px-3.5 py-1.5 text-[13px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[34px] ${
                             active
                               ? "border-[#111318] bg-[#111318] text-white"
                               : "border-[#E6E8EC] bg-white text-[#525866] hover:border-[#CFD4DC] hover:text-[#111318]"
@@ -668,7 +853,7 @@ export function DemoLabPage() {
                   type="button"
                   onClick={() => setProductPreviewOpen((prev) => !prev)}
                   aria-expanded={productPreviewOpen}
-                  className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#717A8C] transition-colors hover:text-[#111318]"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 text-[12.5px] font-semibold text-[#717A8C] transition-colors hover:text-[#111318] sm:min-h-0"
                 >
                   {productPreviewOpen ? (
                     <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} />
