@@ -1,9 +1,9 @@
 from hashlib import sha256
+import json
 import re
 import unicodedata
 
 from bs4 import BeautifulSoup, Tag
-from trafilatura import extract
 
 HIDDEN = "script, style, noscript, svg, template, [hidden], [aria-hidden=true]"
 HIDDEN_STYLE = re.compile(
@@ -12,6 +12,12 @@ HIDDEN_STYLE = re.compile(
 BLOCKS = (
     "address, article, aside, blockquote, dd, div, dl, dt, figcaption, h1, h2, h3, h4, "
     "h5, h6, header, footer, li, main, p, pre, section, table, td, th, tr"
+)
+CHROME = "nav, body > header, body > footer, body > aside, [role=navigation], [role=contentinfo]"
+MAIN = "main, [role=main]"
+CONSENT_BANNER = re.compile(
+    r"(?:(?:cookie|gdpr|privacy)[-_]?(?:consent|banner|notice|popup|dialog)(?:[-_]?(?:banner|notice|dialog))?"
+    r"|consent[-_]?(?:banner|notice|dialog)|onetrust-banner-sdk|cybotcookiebotdialog)", re.I,
 )
 
 
@@ -33,9 +39,11 @@ def visible_document(html: str) -> BeautifulSoup:
     return soup
 
 
-def visible_text(html: str) -> str:
-    soup = visible_document(html)
-    return normalize_text((soup.body or soup).get_text(" ", strip=True))
+def visible_text(content: str | Tag) -> str:
+    if isinstance(content, str):
+        soup = visible_document(content)
+        content = soup.body or soup
+    return normalize_text(content.get_text(" ", strip=True))
 
 
 def block_text(element: Tag) -> str:
@@ -57,8 +65,34 @@ def clean_content(html: str, css_selector: str | None = None) -> str:
             if not any(id(parent) in selected for parent in element.parents)
         ).strip()
 
-    for element in soup.select("nav, body > header, body > footer, body > aside"):
-        if element.parent is not None:
+    body = soup.body or soup
+    for element in body.select(CHROME):
+        if element.parent is not None and element.name != "main" and element.get("role") != "main":
             element.decompose()
-    readable = extract(str(soup), include_comments=False)
-    return normalize_text(readable or "") or block_text(soup.body or soup)
+
+    for element in body.select("div, section, aside, dialog, form"):
+        if element.parent is None or element.get("role") == "main":
+            continue
+        identifiers = [element.get("id", ""), *element.get("class", [])]
+        is_banner = any(CONSENT_BANNER.fullmatch(name) for name in identifiers)
+        if is_banner and not element.select_one(f"{MAIN}, article, [role=article]"):
+            element.decompose()
+
+    body_text = block_text(body)
+    for main in body.select(MAIN):
+        main_text = block_text(main)
+        if len(main_text) >= 150 and len(main_text) * 5 >= len(body_text) * 2:
+            return main_text
+    return body_text
+
+
+def clean_non_html(raw: str, content_type: str) -> str:
+    subtype = content_type.split(";", 1)[0].lower().partition("/")[2]
+    if "json" in subtype:
+        try:
+            formatted = json.dumps(json.loads(raw), indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            formatted.encode("utf-8")
+            return formatted
+        except (ValueError, RecursionError):
+            pass
+    return normalize_text(raw)

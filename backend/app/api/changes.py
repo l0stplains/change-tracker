@@ -75,7 +75,7 @@ def retry_analysis(change_id: UUID, db: DB, user: CurrentUser, payload: Empty | 
     change = owned_change(db, change_id, user.id)
     if change.llm_status != "failed":
         raise APIError(409, "analysis_not_failed", "Only failed analyses can be retried.")
-    run = enqueue_run(db, monitor, change_event_id=change.id)
+    run = enqueue_run(db, monitor, change=change)
     change.llm_status = "pending"
     change.llm_error = None
     commit(db)

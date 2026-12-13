@@ -2,7 +2,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.api.common import PageParams, enqueue_run, lock_monitor, owned
@@ -10,27 +10,40 @@ from app.core.database import DB, utc_now
 from app.core.errors import APIError, commit
 from app.core.security import CurrentUser
 from app.core.ssrf import validate_url
-from app.models import CheckRun, ContextProfile, Monitor, Snapshot
-from app.schemas import Empty, Monitor as MonitorView, MonitorCreate, MonitorPatch, Page, QueuedRun, Run, SnapshotSummary
+from app.models import ChangeEvent, CheckRun, ContextProfile, Monitor, Snapshot
+from app.schemas import (
+    AnalysisRetry, Empty, Monitor as MonitorView, MonitorCreate, MonitorPatch, Page, QueuedRun, Run,
+    SnapshotContent, SnapshotSummary,
+)
 
 router = APIRouter(prefix="/monitors", tags=["monitors"])
+
+
+def latest_snapshot_id(monitor_id):
+    return select(Snapshot.id).where(Snapshot.monitor_id == monitor_id).order_by(Snapshot.version.desc()).limit(1)
 
 
 def monitor_query():
     latest = aliased(CheckRun)
     latest_id = (select(CheckRun.id).where(CheckRun.monitor_id == Monitor.id)
                  .order_by(CheckRun.created_at.desc(), CheckRun.id.desc()).limit(1).correlate(Monitor))
-    return (select(Monitor, latest.status, latest.error_message)
+    latest_snapshot = aliased(Snapshot)
+    snapshot_id = latest_snapshot_id(Monitor.id).correlate(Monitor).scalar_subquery()
+    return (select(Monitor, latest.status, latest.error_message, latest_snapshot.id, func.length(latest_snapshot.content))
             .options(joinedload(Monitor.context_profile))
-            .outerjoin(latest, latest.id == latest_id.scalar_subquery())
+            .join_from(Monitor, latest, latest.id == latest_id.scalar_subquery(), isouter=True)
+            .join_from(Monitor, latest_snapshot, latest_snapshot.id == snapshot_id, isouter=True)
             .execution_options(populate_existing=True))
 
 
-def monitor_view(monitor: Monitor, status: str | None, error: str | None) -> MonitorView:
+def monitor_view(
+    monitor: Monitor, status: str | None, error: str | None, snapshot_id: UUID | None, snapshot_chars: int | None,
+) -> MonitorView:
+    computed = {"last_run_status": status, "last_error_message": error,
+                "latest_snapshot_id": snapshot_id, "latest_snapshot_chars": snapshot_chars}
     return MonitorView.model_validate({
-        **{field: getattr(monitor, field) for field in MonitorView.model_fields
-           if field not in {"last_run_status", "last_error_message"}},
-        "last_run_status": status, "last_error_message": error,
+        **{field: getattr(monitor, field) for field in MonitorView.model_fields if field not in computed},
+        **computed,
     })
 
 
@@ -111,6 +124,21 @@ def check_now(monitor_id: UUID, db: DB, user: CurrentUser, payload: Empty | None
     return QueuedRun(run_id=run.id)
 
 
+@router.post("/{monitor_id}/scan-current", status_code=202)
+def scan_current(monitor_id: UUID, db: DB, user: CurrentUser, payload: Empty | None = None) -> AnalysisRetry:
+    monitor = lock_monitor(db, monitor_id, user.id)
+    snapshot_id = db.scalar(latest_snapshot_id(monitor.id))
+    if snapshot_id is None:
+        raise APIError(409, "no_snapshot_yet", "The monitor needs a snapshot before its current page can be scanned.")
+    change = ChangeEvent(
+        monitor_id=monitor.id, old_snapshot_id=None, new_snapshot_id=snapshot_id,
+        diff_unified="", llm_status="pending", created_at=utc_now(), is_read=False,
+    )
+    run = enqueue_run(db, monitor, change=change)
+    commit(db)
+    return AnalysisRetry(run_id=run.id, change_event_id=change.id)
+
+
 @router.get("/{monitor_id}/runs")
 def list_runs(monitor_id: UUID, db: DB, user: CurrentUser, page: PageParams) -> Page[Run]:
     owned(db, Monitor, monitor_id, user.id)
@@ -127,3 +155,15 @@ def list_snapshots(monitor_id: UUID, db: DB, user: CurrentUser, page: PageParams
                               Snapshot.fetched_at, Snapshot.id)
     return Page(items=[SnapshotSummary(id=id_, version=version, content_sha256=sha256, fetched_at=fetched_at)
                        for id_, version, sha256, fetched_at in rows], next_cursor=cursor)
+
+
+@router.get("/{monitor_id}/snapshots/{snapshot_id}")
+def get_snapshot(monitor_id: UUID, snapshot_id: UUID, db: DB, user: CurrentUser) -> SnapshotContent:
+    snapshot = db.scalar(select(Snapshot).join(Monitor, Monitor.id == Snapshot.monitor_id).where(
+        Snapshot.id == snapshot_id, Snapshot.monitor_id == monitor_id, Monitor.user_id == user.id,
+    ))
+    if snapshot is None:
+        raise APIError(404, "not_found", "Resource not found.")
+    return SnapshotContent(id=snapshot.id, monitor_id=snapshot.monitor_id, version=snapshot.version,
+                           fetched_at=snapshot.fetched_at, content_text=snapshot.content,
+                           content_chars=len(snapshot.content))

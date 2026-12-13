@@ -41,15 +41,20 @@ class Alert:
         })
 
 
-def channel_configured(user: User, channel: str) -> bool:
+def email_provider_configured() -> bool:
     settings = get_settings()
+    if settings.email_provider == "resend":
+        return bool((settings.resend_api_key or "").strip() and settings.resend_from.strip())
+    if settings.email_provider == "smtp":
+        return bool((settings.smtp_host or "").strip() and (settings.smtp_from or "").strip()
+                    and (not settings.smtp_username or settings.smtp_password))
+    return False
+
+
+def channel_configured(user: User, channel: str) -> bool:
     if channel == "webhook":
         return bool(user.notification_settings.get("webhook_url"))
-    if channel != "email" or not user.notification_settings.get("email_enabled"):
-        return False
-    if settings.email_provider == "resend":
-        return bool(settings.resend_api_key and settings.resend_from)
-    return settings.email_provider == "smtp" and bool(settings.smtp_host and settings.smtp_from)
+    return channel == "email" and bool(user.notification_settings.get("email_enabled")) and email_provider_configured()
 
 
 def send_email(recipient: str, alert: Alert, delivery_id: str | None) -> None:

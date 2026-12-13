@@ -14,6 +14,8 @@ ExternalChannel = Literal["email", "webhook"]
 Email = Annotated[EmailStr, BeforeValidator(lambda value: value.strip().lower() if isinstance(value, str) else value)]
 ProfileName = Annotated[str, Field(min_length=1, max_length=120)]
 DisplayName = Annotated[str, Field(min_length=1, max_length=160)]
+PREFERENCE_PROMPT_MAX_LENGTH = 5000
+PreferencePrompt = Annotated[str, Field(max_length=PREFERENCE_PROMPT_MAX_LENGTH)]
 PriceTier = Literal["normal", "promo"]
 DemoTarget = Literal["jobs", "product"]
 
@@ -107,7 +109,7 @@ class CVUpload(BaseModel):
 class MonitorCreate(Input):
     url: str
     display_name: DisplayName
-    preference_prompt: str
+    preference_prompt: PreferencePrompt
     interval_minutes: Interval
     context_profile_id: UUID | None = None
     fetch_mode: FetchMode = "auto"
@@ -117,7 +119,7 @@ class MonitorCreate(Input):
 class MonitorPatch(Patch):
     url: str | None = None
     display_name: DisplayName | None = None
-    preference_prompt: str | None = None
+    preference_prompt: PreferencePrompt | None = None
     interval_minutes: Interval | None = None
     context_profile_id: UUID | None = None
     fetch_mode: FetchMode | None = None
@@ -139,6 +141,8 @@ class Monitor(Resource):
     last_checked_at: datetime | None
     last_run_status: RunStatus | None
     last_error_message: str | None
+    latest_snapshot_id: UUID | None = None
+    latest_snapshot_chars: int | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -167,6 +171,15 @@ class Run(Resource):
 
 
 class SnapshotContent(Resource):
+    id: UUID
+    monitor_id: UUID
+    version: int
+    fetched_at: datetime
+    content_text: str
+    content_chars: int
+
+
+class ChangeSnapshot(Resource):
     id: UUID
     version: int
     content: str
@@ -205,8 +218,8 @@ class ChangeDetail(ChangeSummary):
     reasoning: str | None
     llm_error: str | None
     diff_unified: str
-    old_snapshot: SnapshotContent | None
-    new_snapshot: SnapshotContent
+    old_snapshot: ChangeSnapshot | None
+    new_snapshot: ChangeSnapshot
 
 
 class ReadPatch(Input):
@@ -249,6 +262,7 @@ class UnreadCount(BaseModel):
 class NotificationSettings(Input):
     email_enabled: StrictBool = False
     webhook_url: str | None = None
+    email_provider_configured: bool
 
 
 class NotificationSettingsPatch(Patch):
@@ -295,3 +309,4 @@ class DemoState(DemoToggleResult):
     url: str
     plain_text_preview: str
     updated_at: datetime
+    demo_enabled: bool
