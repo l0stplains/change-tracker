@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { Briefcase, ChevronRight, Loader2, PackageCheck, Tag, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { deriveDisplayName, isValidHttpUrl } from "../lib/format";
+import { deriveDisplayName, formatNumber, isValidHttpUrl, normalizeUserUrl } from "../lib/format";
 import { useDialogFocusTrap } from "../lib/useDialogFocusTrap";
 import type { ContextProfile, FetchMode, IntervalMinutes, Monitor } from "../lib/types";
 
@@ -13,6 +13,14 @@ interface MonitorModalProps {
   onClose: () => void;
   onSaved: (monitor: Monitor, isNew: boolean) => void;
 }
+
+const MAX_PREFERENCE_CHARS = 5000;
+
+const STEP_LABELS: { step: 1 | 2 | 3; label: string }[] = [
+  { step: 1, label: "Page" },
+  { step: 2, label: "What to watch" },
+  { step: 3, label: "Schedule" },
+];
 
 const STARTER_TILES = [
   {
@@ -62,6 +70,19 @@ const FETCH_MODE_OPTIONS: { value: FetchMode; label: string; helper: string }[] 
   },
 ];
 
+function isUrlValidationError(err: ApiError): boolean {
+  if (err.status !== 422 && err.status !== 400) return false;
+  const combined = `${err.code} ${err.message} ${JSON.stringify(err.details ?? "")}`.toLowerCase();
+  return (
+    combined.includes("url") ||
+    combined.includes("host") ||
+    combined.includes("scheme") ||
+    combined.includes("domain") ||
+    combined.includes("private") ||
+    combined.includes("unreachable")
+  );
+}
+
 export function MonitorModal({
   open,
   monitor,
@@ -109,19 +130,38 @@ export function MonitorModal({
 
   if (!open) return null;
 
-  const validateStepOne = (): boolean => {
-    const trimmedUrl = url.trim();
-    if (!isValidHttpUrl(trimmedUrl)) {
-      setUrlError("Enter a full webpage link starting with http:// or https://.");
-      return false;
+  const clearErrors = () => {
+    setUrlError(null);
+    setPromptError(null);
+    setFormError(null);
+  };
+
+  const navigateToStep = (nextStep: 1 | 2 | 3) => {
+    clearErrors();
+    setStep(nextStep);
+  };
+
+  const validateStepOne = (rawValue?: string): string | null => {
+    const normalized = normalizeUserUrl(rawValue ?? url);
+    if (normalized !== url) {
+      setUrl(normalized);
+    }
+    if (!normalized || !isValidHttpUrl(normalized)) {
+      setUrlError("Enter a webpage address like company.com/careers or https://company.com.");
+      return null;
     }
     setUrlError(null);
-    return true;
+    return normalized;
   };
 
   const validateStepTwo = (): boolean => {
-    if (!preferencePrompt.trim()) {
+    const trimmed = preferencePrompt.trim();
+    if (!trimmed) {
       setPromptError("Tell us what change you care about so we know what to highlight.");
+      return false;
+    }
+    if (trimmed.length > MAX_PREFERENCE_CHARS) {
+      setPromptError(`Keep your instructions under ${formatNumber(MAX_PREFERENCE_CHARS)} characters.`);
       return false;
     }
     setPromptError(null);
@@ -131,32 +171,40 @@ export function MonitorModal({
   const applyStarterTile = (template: string) => {
     setPreferencePrompt(template);
     setPromptError(null);
+    setFormError(null);
     setPromptFlash(true);
     window.setTimeout(() => setPromptFlash(false), 600);
   };
 
   const handleContinue = () => {
+    setFormError(null);
     if (step === 1) {
-      if (validateStepOne()) setStep(2);
+      if (validateStepOne()) navigateToStep(2);
       return;
     }
     if (step === 2) {
-      if (validateStepTwo()) setStep(3);
+      if (validateStepTwo()) navigateToStep(3);
     }
+  };
+
+  const handleEditJump = (targetStep: 1 | 2 | 3) => {
+    if (!isEditing || saving || targetStep === step) return;
+    if (step === 1 && url.trim()) {
+      const normalized = normalizeUserUrl(url);
+      if (normalized !== url) setUrl(normalized);
+    }
+    navigateToStep(targetStep);
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (step === 1) {
-      if (validateStepOne()) setStep(2);
-      return;
-    }
-    if (step === 2) {
-      if (validateStepTwo()) setStep(3);
+    if (step < 3) {
+      handleContinue();
       return;
     }
 
-    if (!validateStepOne()) {
+    const normalizedUrl = validateStepOne();
+    if (!normalizedUrl) {
       setStep(1);
       return;
     }
@@ -168,14 +216,13 @@ export function MonitorModal({
     setSaving(true);
     setFormError(null);
 
-    const trimmedUrl = url.trim();
-    const resolvedName = displayName.trim() || deriveDisplayName(trimmedUrl);
+    const resolvedName = displayName.trim() || deriveDisplayName(normalizedUrl);
     const trimmedSelector = cssSelector.trim();
 
     try {
       const saved = monitor
         ? await api.monitors.update(monitor.id, {
-            url: trimmedUrl,
+            url: normalizedUrl,
             display_name: resolvedName,
             preference_prompt: preferencePrompt.trim(),
             interval_minutes: intervalMinutes,
@@ -184,7 +231,7 @@ export function MonitorModal({
             css_selector: trimmedSelector || null,
           })
         : await api.monitors.create({
-            url: trimmedUrl,
+            url: normalizedUrl,
             display_name: resolvedName,
             preference_prompt: preferencePrompt.trim(),
             interval_minutes: intervalMinutes,
@@ -193,11 +240,22 @@ export function MonitorModal({
             css_selector: trimmedSelector || null,
           });
 
+      if (!monitor) {
+        // Trigger an automatic initial snapshot capture best-effort so new pages do not sit empty
+        void api.monitors.checkNow(saved.id).catch(() => {});
+      }
+
       onSaved(saved, !monitor);
       onClose();
     } catch (err) {
       if (err instanceof ApiError) {
-        setFormError(err.message);
+        if (isUrlValidationError(err)) {
+          setUrlError(err.message);
+          setFormError(null);
+          setStep(1);
+        } else {
+          setFormError(err.message);
+        }
       } else {
         setFormError("Could not save right now. Please try again.");
       }
@@ -242,27 +300,63 @@ export function MonitorModal({
               onClick={onClose}
               disabled={saving}
               aria-label="Close modal"
-              className="rounded-full p-1.5 text-[#717A8C] transition-colors hover:bg-[#EFF1F5] hover:text-[#111318]"
+              className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-[#717A8C] transition-colors hover:bg-[#EFF1F5] hover:text-[#111318] sm:min-h-[32px] sm:min-w-[32px]"
             >
               <X className="h-4 w-4" strokeWidth={2} />
             </button>
           </div>
 
-          {/* 3-segment progress bar */}
-          <div className="mt-3 grid grid-cols-3 gap-1.5" aria-hidden="true">
-            {([1, 2, 3] as const).map((idx) => (
-              <div
-                key={idx}
-                className={`h-1 rounded-full transition-colors duration-200 ${
-                  idx <= step ? "bg-[#0055FF]" : "bg-[#E6E8EC]"
-                }`}
-              />
-            ))}
-          </div>
+          {/* 3-segment progress bar (directly clickable in Edit mode) */}
+          {isEditing ? (
+            <div className="mt-2.5 grid grid-cols-3 gap-1.5" role="navigation" aria-label="Edit steps">
+              {STEP_LABELS.map((item) => {
+                const active = item.step === step;
+                const completed = item.step <= step;
+                return (
+                  <button
+                    key={item.step}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleEditJump(item.step)}
+                    aria-current={active ? "step" : undefined}
+                    className="group flex min-h-[40px] flex-col justify-center gap-1.5 rounded-lg py-1 text-left transition-colors focus-visible:outline-2 sm:min-h-[32px]"
+                  >
+                    <span
+                      className={`block h-1 w-full rounded-full transition-colors duration-200 ${
+                        completed
+                          ? "bg-[#0055FF]"
+                          : "bg-[#E6E8EC] group-hover:bg-[#CFD4DC]"
+                      }`}
+                    />
+                    <span
+                      className={`truncate text-[11.5px] font-semibold transition-colors ${
+                        active
+                          ? "text-[#111318]"
+                          : "text-[#717A8C] group-hover:text-[#111318]"
+                      }`}
+                    >
+                      {item.step}. {item.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="mt-3 grid grid-cols-3 gap-1.5" aria-hidden="true">
+              {([1, 2, 3] as const).map((idx) => (
+                <div
+                  key={idx}
+                  className={`h-1 rounded-full transition-colors duration-200 ${
+                    idx <= step ? "bg-[#0055FF]" : "bg-[#E6E8EC]"
+                  }`}
+                />
+              ))}
+            </div>
+          )}
 
           <h2
             id="monitor-modal-title"
-            className="mt-5 text-[20px] font-bold leading-[1.28] tracking-[-0.025em] text-[#111318]"
+            className="mt-4 text-[20px] font-bold leading-[1.28] tracking-[-0.025em] text-[#111318]"
           >
             {stepHeading}
           </h2>
@@ -294,14 +388,27 @@ export function MonitorModal({
                     onChange={(e) => {
                       setUrl(e.target.value);
                       if (urlError) setUrlError(null);
+                      if (formError) setFormError(null);
                     }}
-                    placeholder="https://company.com/careers"
+                    onBlur={() => {
+                      if (url.trim()) {
+                        const normalized = normalizeUserUrl(url);
+                        if (normalized !== url) {
+                          setUrl(normalized);
+                        }
+                      }
+                    }}
+                    placeholder="company.com/careers"
                     aria-invalid={Boolean(urlError)}
                     className="field-input type-mono"
                   />
-                  {urlError && (
+                  {urlError ? (
                     <p className="mt-1.5 text-[12.5px] font-medium text-[#B42318]">
                       {urlError}
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 text-[12.5px] text-[#717A8C]">
+                      Paste a link or domain name. We&apos;ll add https:// automatically.
                     </p>
                   )}
                 </div>
@@ -316,7 +423,10 @@ export function MonitorModal({
                     type="text"
                     maxLength={160}
                     value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
+                    onChange={(e) => {
+                      setDisplayName(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="e.g. Acme Careers"
                     className="field-input"
                   />
@@ -333,7 +443,7 @@ export function MonitorModal({
                   <div className="mb-2 text-[12.5px] font-semibold text-[#717A8C]">
                     Quick starters
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     {STARTER_TILES.map((tile) => {
                       const Icon = tile.icon;
                       return (
@@ -341,10 +451,10 @@ export function MonitorModal({
                           key={tile.label}
                           type="button"
                           onClick={() => applyStarterTile(tile.prompt)}
-                          className="flex flex-col items-start gap-1.5 rounded-xl border border-[#E6E8EC] bg-[#F6F7F9] p-3 text-left transition-colors hover:border-[#CFD4DC] hover:bg-[#EFF1F5]"
+                          className="flex min-h-[44px] flex-row items-center gap-3 rounded-xl border border-[#E6E8EC] bg-[#F6F7F9] p-3 text-left transition-colors hover:border-[#CFD4DC] hover:bg-[#EFF1F5] sm:flex-col sm:items-start sm:gap-1.5"
                         >
                           <Icon
-                            className="h-4 w-4 text-[#111318]"
+                            className="h-4 w-4 shrink-0 text-[#111318]"
                             strokeWidth={1.9}
                             aria-hidden="true"
                           />
@@ -371,24 +481,31 @@ export function MonitorModal({
                     rows={4}
                     autoFocus
                     required
+                    maxLength={MAX_PREFERENCE_CHARS}
                     value={preferencePrompt}
                     onChange={(e) => {
                       setPreferencePrompt(e.target.value);
                       if (promptError) setPromptError(null);
+                      if (formError) setFormError(null);
                     }}
                     placeholder="e.g. Let me know when a remote Python role for fresh graduates opens"
                     aria-invalid={Boolean(promptError)}
                     className={`field-input resize-y ${promptFlash ? "field-input-flash" : ""}`}
                   />
-                  {promptError ? (
-                    <p className="mt-1.5 text-[12.5px] font-medium text-[#B42318]">
-                      {promptError}
-                    </p>
-                  ) : (
-                    <p className="mt-1.5 text-[12.5px] text-[#717A8C]">
-                      Write in English or Indonesian — summaries automatically match your language.
-                    </p>
-                  )}
+                  <div className="mt-1.5 flex items-start justify-between gap-3">
+                    {promptError ? (
+                      <p className="text-[12.5px] font-medium text-[#B42318]">{promptError}</p>
+                    ) : (
+                      <p className="text-[12.5px] text-[#717A8C]">
+                        Write in English or Indonesian. Summaries automatically match your language.
+                      </p>
+                    )}
+                    {preferencePrompt.length > 4000 && (
+                      <span className="shrink-0 text-[12px] font-medium text-[#717A8C] tabular-nums">
+                        {formatNumber(preferencePrompt.length)} / {formatNumber(MAX_PREFERENCE_CHARS)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </>
             )}
@@ -411,7 +528,7 @@ export function MonitorModal({
                           role="radio"
                           aria-checked={selected}
                           onClick={() => setIntervalMinutes(option.value)}
-                          className={`rounded-full border px-3 py-2 text-[13px] font-semibold transition-colors ${
+                          className={`min-h-[40px] rounded-full border px-3 py-2 text-[13px] font-semibold transition-colors sm:min-h-[36px] ${
                             selected
                               ? "border-[#111318] bg-[#111318] text-white"
                               : "border-[#E6E8EC] bg-white text-[#525866] hover:border-[#CFD4DC] hover:text-[#111318]"
@@ -479,7 +596,7 @@ export function MonitorModal({
                     type="button"
                     onClick={() => setMoreOptionsOpen((prev) => !prev)}
                     aria-expanded={moreOptionsOpen}
-                    className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#525866] transition-colors hover:text-[#111318]"
+                    className="inline-flex min-h-[40px] items-center gap-1.5 text-[13px] font-semibold text-[#525866] transition-colors hover:text-[#111318] sm:min-h-0"
                   >
                     <ChevronRight
                       className={`h-4 w-4 transition-transform duration-150 ${
@@ -554,12 +671,19 @@ export function MonitorModal({
           <div className="shrink-0 flex items-center justify-between gap-2 border-t border-[#E6E8EC] bg-white px-6 py-4">
             {step === 1 ? (
               <>
-                <button type="button" className="btn-ghost" onClick={onClose} disabled={saving}>
+                <button
+                  key="step-1-cancel"
+                  type="button"
+                  className="btn-ghost min-h-[40px] sm:min-h-[34px]"
+                  onClick={onClose}
+                  disabled={saving}
+                >
                   Cancel
                 </button>
                 <button
+                  key="step-continue"
                   type="button"
-                  className="btn-primary whitespace-nowrap"
+                  className="btn-primary min-h-[42px] whitespace-nowrap sm:min-h-[38px]"
                   onClick={handleContinue}
                   disabled={saving}
                 >
@@ -569,16 +693,18 @@ export function MonitorModal({
             ) : step === 2 ? (
               <>
                 <button
+                  key="step-2-back"
                   type="button"
-                  className="btn-ghost"
-                  onClick={() => setStep(1)}
+                  className="btn-ghost min-h-[40px] sm:min-h-[34px]"
+                  onClick={() => navigateToStep(1)}
                   disabled={saving}
                 >
                   Back
                 </button>
                 <button
+                  key="step-continue"
                   type="button"
-                  className="btn-primary whitespace-nowrap"
+                  className="btn-primary min-h-[42px] whitespace-nowrap sm:min-h-[38px]"
                   onClick={handleContinue}
                   disabled={saving}
                 >
@@ -588,14 +714,20 @@ export function MonitorModal({
             ) : (
               <>
                 <button
+                  key="step-3-back"
                   type="button"
-                  className="btn-ghost"
-                  onClick={() => setStep(2)}
+                  className="btn-ghost min-h-[40px] sm:min-h-[34px]"
+                  onClick={() => navigateToStep(2)}
                   disabled={saving}
                 >
                   Back
                 </button>
-                <button type="submit" className="btn-primary whitespace-nowrap" disabled={saving}>
+                <button
+                  key="step-submit"
+                  type="submit"
+                  className="btn-primary min-h-[42px] whitespace-nowrap sm:min-h-[38px]"
+                  disabled={saving}
+                >
                   {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />}
                   <span>{isEditing ? "Save changes" : "Start watching"}</span>
                 </button>

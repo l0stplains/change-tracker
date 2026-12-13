@@ -21,11 +21,38 @@ export function deriveDisplayName(rawUrl: string): string {
       const last = segments[segments.length - 1]
         .replace(/[-_]+/g, " ")
         .replace(/\b\w/g, (c) => c.toUpperCase());
-      return `${host} — ${last}`.slice(0, 120);
+      return `${host} - ${last}`.slice(0, 120);
     }
     return host.slice(0, 120);
   } catch {
     return rawUrl.slice(0, 120);
+  }
+}
+
+export function normalizeUserUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  // Keep other explicit schemes (like ftp:// or javascript:) intact so URL validation rejects them
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[^/\s]+:\d+(\/|$)/.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+export function resolvePublicPageUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isInternalDemoHost = host === "api" || host === "localhost" || host === "127.0.0.1";
+    if (isInternalDemoHost && parsed.pathname.startsWith("/demo/")) {
+      return `${window.location.origin}${parsed.pathname}${parsed.search}`;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
   }
 }
 
@@ -143,30 +170,131 @@ export function formatNumber(n: number): string {
   return new Intl.NumberFormat("en-US").format(n);
 }
 
-export function humanizeFetchError(url: string, errorMessage: string | null): {
-  message: string;
-  suggestBrowser: boolean;
-} {
-  const domain = extractDomain(url);
-  const lower = (errorMessage || "").toLowerCase();
+export function formatCompactChars(chars: number): string {
+  if (chars >= 1000) {
+    const k = chars / 1000;
+    return `${k >= 10 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}k chars`;
+  }
+  return `${chars} chars`;
+}
 
-  if (lower.includes("403") || lower.includes("forbidden") || lower.includes("blocked")) {
+export function formatFriendlyFetchError(message: string | null): {
+  summary: string;
+  suggestBrowserMode: boolean;
+} {
+  const raw = (message || "").trim();
+  const lower = raw.toLowerCase();
+
+  if (lower.includes("429") || lower.includes("too many requests") || lower.includes("rate limit")) {
     return {
-      message:
-        "This site blocked the standard check. Edit this page and switch Fetch mode to Rendered browser under More options.",
-      suggestBrowser: true,
+      summary:
+        "This site temporarily limited automated checks. Trying browser mode or checking less often may help.",
+      suggestBrowserMode: true,
     };
   }
+
+  if (
+    lower.includes("403") ||
+    lower.includes("406") ||
+    lower.includes("forbidden") ||
+    lower.includes("not acceptable") ||
+    lower.includes("blocked") ||
+    lower.includes("access denied") ||
+    lower.includes("cloudflare") ||
+    lower.includes("captcha") ||
+    lower.includes("bot")
+  ) {
+    return {
+      summary: "This site blocked our standard check. Browser mode usually works better here.",
+      suggestBrowserMode: true,
+    };
+  }
+
+  if (
+    lower.includes("empty") ||
+    lower.includes("javascript") ||
+    lower.includes("noscript") ||
+    lower.includes("no readable") ||
+    lower.includes("blank page") ||
+    lower.includes("app shell")
+  ) {
+    return {
+      summary:
+        "This page returned little or no readable text during a standard check. It likely needs browser mode to load JavaScript.",
+      suggestBrowserMode: true,
+    };
+  }
+
+  if (lower.includes("404") || lower.includes("not found")) {
+    return {
+      summary: "This page could not be found (404). Double-check that the link is still active.",
+      suggestBrowserMode: false,
+    };
+  }
+
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("sign in")) {
+    return {
+      summary: "This page requires signing in, so we cannot read it automatically.",
+      suggestBrowserMode: false,
+    };
+  }
+
+  if (
+    lower.includes("unsupported") ||
+    lower.includes("content-type") ||
+    lower.includes("content type") ||
+    lower.includes("non-html") ||
+    lower.includes("binary")
+  ) {
+    return {
+      summary: "This link does not point to a regular webpage we can read.",
+      suggestBrowserMode: false,
+    };
+  }
+
   if (lower.includes("timeout") || lower.includes("timed out")) {
     return {
-      message: `Could not reach ${domain} during the last check (timed out). Your previous history is safe.`,
-      suggestBrowser: true,
+      summary:
+        "This page took too long to respond during the last check. Your previous history is safe.",
+      suggestBrowserMode: true,
     };
   }
+
+  if (
+    lower.includes("connection") ||
+    lower.includes("dns") ||
+    lower.includes("name or service") ||
+    lower.includes("getaddrinfo") ||
+    lower.includes("unreachable") ||
+    lower.includes("ssl") ||
+    lower.includes("certificate") ||
+    lower.includes("network") ||
+    lower.includes("500") ||
+    lower.includes("502") ||
+    lower.includes("503") ||
+    lower.includes("504")
+  ) {
+    return {
+      summary: "Could not reach this site during the last check. Your previous history is safe.",
+      suggestBrowserMode: false,
+    };
+  }
+
+  // Sanitize internal loopback addresses before any fallback
+  const sanitized = raw
+    .replace(/https?:\/\/(?:127\.0\.0\.1|localhost|api)(?::\d+)?[^\s)"]*/gi, "the page")
+    .replace(/\b(?:127\.0\.0\.1|localhost|api):\d+\b/gi, "the server")
+    .trim();
+
+  if (sanitized && sanitized.length <= 160 && !/[{}[\]<>]/.test(sanitized)) {
+    return {
+      summary: `Could not check this page: ${sanitized}`,
+      suggestBrowserMode: false,
+    };
+  }
+
   return {
-    message: errorMessage
-      ? `Could not check ${domain}: ${errorMessage}`
-      : `Could not reach ${domain} during the last check. Your previous history is safe.`,
-    suggestBrowser: false,
+    summary: "Could not check this page during the last attempt. Your previous history is safe.",
+    suggestBrowserMode: false,
   };
 }

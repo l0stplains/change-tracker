@@ -15,11 +15,15 @@ export function SettingsPage() {
 
   const [loading, setLoading] = useState(true);
   const [emailEnabled, setEmailEnabled] = useState(false);
+  const [emailProviderConfigured, setEmailProviderConfigured] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState("");
   const [savedWebhookUrl, setSavedWebhookUrl] = useState<string>("");
 
   const [emailSavedNotice, setEmailSavedNotice] = useState(false);
   const [savingEmail, setSavingEmail] = useState(false);
+  const [sendingEmailTest, setSendingEmailTest] = useState(false);
+  const [emailTestStatus, setEmailTestStatus] = useState<InlineStatus | null>(null);
+
   const [savingWebhook, setSavingWebhook] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [webhookStatus, setWebhookStatus] = useState<InlineStatus | null>(null);
@@ -32,6 +36,7 @@ export function SettingsPage() {
       .then((settings) => {
         if (!active) return;
         setEmailEnabled(settings.email_enabled);
+        setEmailProviderConfigured(Boolean(settings.email_provider_configured));
         setWebhookUrl(settings.webhook_url ?? "");
         setSavedWebhookUrl(settings.webhook_url ?? "");
       })
@@ -51,13 +56,16 @@ export function SettingsPage() {
   }, []);
 
   const handleToggleEmail = async () => {
+    if (!emailProviderConfigured) return;
     const next = !emailEnabled;
     setEmailEnabled(next);
     setSavingEmail(true);
     setEmailSavedNotice(false);
+    setEmailTestStatus(null);
     try {
       const updated = await api.notifications.updateSettings({ email_enabled: next });
       setEmailEnabled(updated.email_enabled);
+      setEmailProviderConfigured(Boolean(updated.email_provider_configured));
       setEmailSavedNotice(true);
       window.setTimeout(() => setEmailSavedNotice(false), 2200);
     } catch (err) {
@@ -67,6 +75,29 @@ export function SettingsPage() {
       );
     } finally {
       setSavingEmail(false);
+    }
+  };
+
+  const handleSendEmailTest = async () => {
+    if (!emailProviderConfigured || !emailEnabled) return;
+    setSendingEmailTest(true);
+    setEmailTestStatus(null);
+    try {
+      await api.notifications.sendTest("email");
+      setEmailTestStatus({
+        tone: "success",
+        message: "Test email queued. Check your inbox in a few seconds.",
+      });
+    } catch (err) {
+      setEmailTestStatus({
+        tone: "error",
+        message:
+          err instanceof ApiError
+            ? err.message
+            : "Could not send a test email right now.",
+      });
+    } finally {
+      setSendingEmailTest(false);
     }
   };
 
@@ -145,7 +176,7 @@ export function SettingsPage() {
         message:
           err instanceof ApiError && err.status !== 500
             ? `Test failed: ${err.message}`
-            : "Test failed — the webhook URL returned an error. Make sure it's active and copied completely.",
+            : "Test failed: the webhook URL returned an error. Make sure it's active and copied completely.",
       });
     } finally {
       setSendingTest(false);
@@ -197,50 +228,105 @@ export function SettingsPage() {
               </div>
 
               {/* Email alerts */}
-              <div className="flex items-start justify-between gap-4 py-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[15px] font-semibold text-[#111318]">
-                      Email alerts
-                    </span>
-                    {emailSavedNotice && (
-                      <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#008A52]">
-                        <Check className="h-3.5 w-3.5" strokeWidth={2.3} />
-                        Saved
+              <div className="py-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[15px] font-semibold text-[#111318]">
+                        Email alerts
                       </span>
-                    )}
+                      {emailSavedNotice && (
+                        <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#008A52]">
+                          <Check className="h-3.5 w-3.5" strokeWidth={2.3} />
+                          Saved
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[13.5px] text-[#525866]">
+                      Only for Priority matches, sent to{" "}
+                      <span className="font-medium text-[#111318]">{user?.email}</span>.
+                    </p>
                   </div>
-                  <p className="mt-0.5 text-[13.5px] text-[#525866]">
-                    Only for Priority matches, sent to{" "}
-                    <span className="font-medium text-[#111318]">{user?.email}</span>.
-                  </p>
-                </div>
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={emailEnabled}
-                  aria-label="Enable email alerts for Priority matches"
-                  disabled={savingEmail}
-                  onClick={() => void handleToggleEmail()}
-                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center"
-                >
-                  <span
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                      emailEnabled ? "bg-[#0055FF]" : "bg-[#CFD4DC]"
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={emailProviderConfigured && emailEnabled}
+                    aria-label="Enable email alerts for Priority matches"
+                    disabled={!emailProviderConfigured || savingEmail}
+                    onClick={() => void handleToggleEmail()}
+                    className={`inline-flex min-h-[44px] shrink-0 items-center sm:min-h-[36px] ${
+                      !emailProviderConfigured
+                        ? "cursor-not-allowed opacity-45"
+                        : "cursor-pointer"
                     }`}
                   >
                     <span
-                      className={`inline-block h-4.5 w-4.5 rounded-full bg-white shadow-xs transition-transform ${
-                        emailEnabled ? "translate-x-[22px]" : "translate-x-[3px]"
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                        emailProviderConfigured && emailEnabled
+                          ? "bg-[#0055FF]"
+                          : "bg-[#CFD4DC]"
                       }`}
-                    />
-                  </span>
-                </button>
+                    >
+                      <span
+                        className={`inline-block h-4.5 w-4.5 rounded-full bg-white shadow-xs transition-transform ${
+                          emailProviderConfigured && emailEnabled
+                            ? "translate-x-[22px]"
+                            : "translate-x-[3px]"
+                        }`}
+                      />
+                    </span>
+                  </button>
+                </div>
+
+                {!emailProviderConfigured ? (
+                  <div className="mt-3 rounded-xl bg-[#F6F7F9] px-3.5 py-2.5 text-[13px] leading-[1.5] text-[#525866]">
+                    Email delivery is not configured on this server yet. Set{" "}
+                    <code className="type-mono text-[12px] text-[#111318]">EMAIL_PROVIDER</code> in{" "}
+                    <code className="type-mono text-[12px] text-[#111318]">.env</code> to enable
+                    email alerts.
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      className="btn-secondary min-h-[40px] px-3.5 py-1.5 text-[13px] sm:min-h-[34px]"
+                      disabled={!emailProviderConfigured || !emailEnabled || sendingEmailTest}
+                      onClick={() => void handleSendEmailTest()}
+                    >
+                      {sendingEmailTest ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
+                          <span>Sending...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                          <span>Send test</span>
+                        </>
+                      )}
+                    </button>
+                    {emailTestStatus && (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className="text-[13px] font-medium"
+                        style={{
+                          color:
+                            emailTestStatus.tone === "success"
+                              ? "var(--priority-bg)"
+                              : "var(--error-text)",
+                        }}
+                      >
+                        {emailTestStatus.message}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Discord / Webhook */}
-              <form onSubmit={handleSaveWebhook} className="py-5">
+              <form onSubmit={handleSaveWebhook} noValidate className="py-5">
                 <label
                   htmlFor="webhook-url"
                   className="block text-[15px] font-semibold text-[#111318]"
@@ -265,14 +351,14 @@ export function SettingsPage() {
                   />
                   <button
                     type="button"
-                    className="btn-secondary shrink-0"
+                    className="btn-secondary min-h-[42px] shrink-0 sm:min-h-[38px]"
                     onClick={() => void handleSendTest()}
                     disabled={sendingTest || savingWebhook}
                   >
                     {sendingTest ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.2} />
-                        <span>Sending…</span>
+                        <span>Sending...</span>
                       </>
                     ) : (
                       <>
@@ -302,7 +388,7 @@ export function SettingsPage() {
                 <div className="mt-4">
                   <button
                     type="submit"
-                    className="btn-primary"
+                    className="btn-primary min-h-[42px] sm:min-h-[38px]"
                     disabled={savingWebhook || sendingTest}
                   >
                     {savingWebhook && (
@@ -332,7 +418,11 @@ export function SettingsPage() {
                     {user?.email}
                   </div>
                 </div>
-                <button type="button" className="btn-secondary" onClick={logout}>
+                <button
+                  type="button"
+                  className="btn-secondary min-h-[42px] sm:min-h-[38px]"
+                  onClick={logout}
+                >
                   <LogOut className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
                   <span>Sign out</span>
                 </button>

@@ -3,19 +3,24 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   ArrowUpRight,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  FileText,
   History,
   Loader2,
   RefreshCw,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { formatTimestamp } from "../lib/format";
+import { pollChangeAnalysis } from "../lib/checkRunner";
+import { formatNumber, formatTimestamp, resolvePublicPageUrl } from "../lib/format";
 import type { ChangeDetail, ChangeSummary, Monitor, SnapshotSummary } from "../lib/types";
 import { DiffViewer } from "../components/DiffViewer";
 import { EvidenceStrip } from "../components/EvidenceStrip";
 import { SkeletonRows } from "../components/SkeletonRows";
+import { SnapshotPreviewModal } from "../components/SnapshotPreviewModal";
 import { useToast } from "../components/Toast";
 import { VerdictBadge } from "../components/VerdictBadge";
 
@@ -35,12 +40,14 @@ export function ChangeDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Progressive disclosure at bottom — collapsed by default unless ?tab=diff
+  // Progressive disclosure at bottom: collapsed by default unless ?tab=diff
   const [disclosureTab, setDisclosureTab] = useState<DisclosureTab>(() =>
     searchParams.get("tab") === "diff" ? "changes" : null
   );
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [previewSnapshotId, setPreviewSnapshotId] = useState<string | null>(null);
+  const [copiedCaptured, setCopiedCaptured] = useState(false);
 
   // Inline "Adjust what I watch for" panel
   const [tuningOpen, setTuningOpen] = useState(false);
@@ -48,6 +55,7 @@ export function ChangeDetailPage() {
   const [savingPreference, setSavingPreference] = useState(false);
   const [togglingRead, setTogglingRead] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [retryStatusText, setRetryStatusText] = useState<string | null>(null);
 
   const loadDetail = useCallback(async () => {
     if (!id) return;
@@ -92,6 +100,8 @@ export function ChangeDetailPage() {
     setSnapshots([]);
     setMonitorChanges([]);
     setTuningOpen(false);
+    setPreviewSnapshotId(null);
+    setCopiedCaptured(false);
     setDisclosureTab(searchParams.get("tab") === "diff" ? "changes" : null);
     void loadDetail();
   }, [id, loadDetail, searchParams]);
@@ -151,18 +161,47 @@ export function ChangeDetailPage() {
   const handleRetryAnalysis = async () => {
     if (!detail) return;
     setRetrying(true);
+    setRetryStatusText("Queued...");
     try {
-      await api.changes.retryAnalysis(detail.id);
-      setDetail({ ...detail, llm_status: "pending", llm_error: null });
-      notify("Retrying summary. Checking for result…");
-      window.setTimeout(() => {
-        void loadDetail();
-        void refreshUnreadCount();
-      }, 3000);
+      const queued = await api.changes.retryAnalysis(detail.id);
+      setDetail((prev) => (prev ? { ...prev, llm_status: "pending", llm_error: null } : prev));
+      const outcome = await pollChangeAnalysis(
+        detail.monitor_id,
+        queued.run_id,
+        queued.change_event_id,
+        (status) => setRetryStatusText(status)
+      );
+
+      if (outcome.change) {
+        setDetail(outcome.change);
+      } else {
+        await loadDetail();
+      }
+      await refreshUnreadCount();
+
+      if (outcome.timedOut) {
+        notify("Still summarizing in the background. Refresh shortly.");
+      } else if (outcome.change?.llm_status === "failed") {
+        notify("Summary retry failed again. You can inspect the page text below.", "error");
+      } else {
+        notify("Summary updated.", "success");
+      }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : "Could not retry summary.", "error");
     } finally {
       setRetrying(false);
+      setRetryStatusText(null);
+    }
+  };
+
+  const handleCopyCapturedText = async () => {
+    if (!detail?.new_snapshot.content) return;
+    try {
+      await navigator.clipboard.writeText(detail.new_snapshot.content);
+      setCopiedCaptured(true);
+      window.setTimeout(() => setCopiedCaptured(false), 1800);
+    } catch {
+      // Ignore clipboard failures in restricted contexts
     }
   };
 
@@ -171,7 +210,7 @@ export function ChangeDetailPage() {
       <div className="mx-auto max-w-[640px] px-5 py-8 sm:py-10">
         <Link
           to="/updates"
-          className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#525866] hover:text-[#111318]"
+          className="inline-flex min-h-[40px] items-center gap-1.5 text-[13.5px] font-medium text-[#525866] hover:text-[#111318] sm:min-h-0"
         >
           <ArrowLeft className="h-4 w-4" strokeWidth={2} />
           <span>Back to Updates</span>
@@ -188,7 +227,7 @@ export function ChangeDetailPage() {
       <div className="mx-auto max-w-[640px] px-5 py-8 sm:py-10">
         <Link
           to="/updates"
-          className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#525866] hover:text-[#111318]"
+          className="inline-flex min-h-[40px] items-center gap-1.5 text-[13.5px] font-medium text-[#525866] hover:text-[#111318] sm:min-h-0"
         >
           <ArrowLeft className="h-4 w-4" strokeWidth={2} />
           <span>Back to Updates</span>
@@ -205,9 +244,17 @@ export function ChangeDetailPage() {
   }
 
   const isFailed = detail.llm_status === "failed";
+  const isInitialScan = detail.old_snapshot === null && !detail.diff_unified.trim();
+  const publicUrl = resolvePublicPageUrl(detail.monitor_url);
+
   const headline = isFailed
-    ? `Change detected on ${detail.monitor_name}`
-    : detail.headline || `Change detected on ${detail.monitor_name}`;
+    ? isInitialScan
+      ? `Initial scan of ${detail.monitor_name}`
+      : `Change detected on ${detail.monitor_name}`
+    : detail.headline ||
+      (isInitialScan
+        ? `Initial scan of ${detail.monitor_name}`
+        : `Change detected on ${detail.monitor_name}`);
 
   const summaryText = detail.summary?.trim() || "";
   const reasoningText = detail.reasoning?.trim() || "";
@@ -221,7 +268,7 @@ export function ChangeDetailPage() {
       {/* Quiet back navigation */}
       <Link
         to="/updates"
-        className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#525866] transition-colors hover:text-[#111318]"
+        className="inline-flex min-h-[40px] items-center gap-1.5 text-[13.5px] font-medium text-[#525866] transition-colors hover:text-[#111318] sm:min-h-0"
       >
         <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
         <span>Back to Updates</span>
@@ -230,15 +277,25 @@ export function ChangeDetailPage() {
       {/* Main Letter-Like Reading Sheet */}
       <article className="mt-6">
         {/* Top Meta: Solid Priority tag (or clean monochrome detail chip) + Site Name · Timestamp */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <VerdictBadge
             verdict={detail.verdict}
             llmStatus={detail.llm_status}
             variant="detail"
           />
+          {isInitialScan && (
+            <span className="rounded-[6px] bg-[#F0F2F5] px-2 py-0.5 text-[11.5px] font-semibold text-[#3E4450]">
+              Initial page scan
+            </span>
+          )}
           <span className="text-[13px] font-medium text-[#717A8C]">
-            {detail.monitor_name} ·{" "}
-            <time dateTime={detail.created_at}>{formatTimestamp(detail.created_at)}</time>
+            <span>{detail.monitor_name}</span>
+            <span className="mx-1.5" aria-hidden="true">
+              ·
+            </span>
+            <time dateTime={detail.created_at} className="whitespace-nowrap">
+              {formatTimestamp(detail.created_at)}
+            </time>
           </span>
         </div>
 
@@ -249,11 +306,14 @@ export function ChangeDetailPage() {
         {isFailed ? (
           <div className="mt-5 rounded-xl bg-[#FEF5F5] p-4 text-[14.5px] leading-[1.6] text-[#912018]">
             <p className="m-0 font-semibold text-[#B42318]">
-              We saved what changed on the page, but couldn&apos;t generate a summary right now.
+              {isInitialScan
+                ? "We captured this page, but couldn't generate a summary right now."
+                : "We saved what changed on the page, but couldn't generate a summary right now."}
             </p>
             <p className="mt-1.5 m-0 text-[13.5px]">
-              You can retry the summary below or expand what changed on the page to inspect it
-              directly.
+              {isInitialScan
+                ? "You can retry the summary below or expand the captured page text to read it directly."
+                : "You can retry the summary below or expand what changed on the page to inspect it directly."}
             </p>
             {detail.llm_error && (
               <details className="mt-3 text-[12.5px]">
@@ -298,13 +358,13 @@ export function ChangeDetailPage() {
           </section>
         )}
 
-        {/* Clean Action Row — ONE Cobalt primary pill CTA */}
+        {/* Clean Action Row: ONE Cobalt primary pill CTA */}
         <div className="mt-7 flex flex-wrap items-center gap-2.5">
           {isFailed && (
             <button
               type="button"
-              className="btn-primary"
-              onClick={handleRetryAnalysis}
+              className="btn-primary min-h-[42px] sm:min-h-[38px]"
+              onClick={() => void handleRetryAnalysis()}
               disabled={retrying}
             >
               {retrying ? (
@@ -312,15 +372,15 @@ export function ChangeDetailPage() {
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
               )}
-              <span>Retry summary</span>
+              <span>{retrying ? retryStatusText || "Retrying..." : "Retry summary"}</span>
             </button>
           )}
 
           <a
-            href={detail.monitor_url}
+            href={publicUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className={isFailed ? "btn-secondary" : "btn-primary"}
+            className={`${isFailed ? "btn-secondary" : "btn-primary"} min-h-[42px] sm:min-h-[38px]`}
           >
             <span>Visit page</span>
             <ArrowUpRight className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
@@ -329,7 +389,7 @@ export function ChangeDetailPage() {
           {monitor && (
             <button
               type="button"
-              className="btn-secondary"
+              className="btn-secondary min-h-[42px] sm:min-h-[38px]"
               onClick={() => setTuningOpen((prev) => !prev)}
               aria-expanded={tuningOpen}
             >
@@ -339,8 +399,8 @@ export function ChangeDetailPage() {
 
           <button
             type="button"
-            className="btn-ghost text-[13px] text-[#717A8C]"
-            onClick={handleToggleRead}
+            className="btn-ghost min-h-[40px] text-[13px] text-[#717A8C] sm:min-h-[34px]"
+            onClick={() => void handleToggleRead()}
             disabled={togglingRead}
           >
             {detail.is_read ? "Mark unread" : "Mark read"}
@@ -360,6 +420,7 @@ export function ChangeDetailPage() {
               id="inline-preference"
               rows={3}
               required
+              maxLength={5000}
               value={preferenceDraft}
               onChange={(e) => setPreferenceDraft(e.target.value)}
               className="field-input mt-2.5 resize-y"
@@ -367,7 +428,7 @@ export function ChangeDetailPage() {
             <div className="mt-3.5 flex items-center justify-end gap-2">
               <button
                 type="button"
-                className="btn-ghost"
+                className="btn-ghost min-h-[40px] sm:min-h-[34px]"
                 onClick={() => {
                   setPreferenceDraft(monitor.preference_prompt);
                   setTuningOpen(false);
@@ -378,7 +439,7 @@ export function ChangeDetailPage() {
               </button>
               <button
                 type="submit"
-                className="btn-primary min-h-[36px] py-1.5"
+                className="btn-primary min-h-[40px] py-1.5 sm:min-h-[36px]"
                 disabled={savingPreference || !preferenceDraft.trim()}
               >
                 {savingPreference && (
@@ -391,9 +452,9 @@ export function ChangeDetailPage() {
         )}
       </article>
 
-      {/* Progressive Disclosure at Bottom — Collapsed by default */}
+      {/* Progressive Disclosure at Bottom: Collapsed by default */}
       <section
-        aria-label="What changed on the page and history"
+        aria-label="Captured page details and history"
         className="mt-10 border-t border-[#E6E8EC] pt-6"
       >
         <div className="flex flex-wrap items-center gap-2">
@@ -403,7 +464,7 @@ export function ChangeDetailPage() {
               setDisclosureTab((prev) => (prev === "changes" ? null : "changes"))
             }
             aria-expanded={disclosureTab === "changes"}
-            className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-semibold transition-colors ${
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-semibold transition-colors sm:min-h-[36px] ${
               disclosureTab === "changes"
                 ? "border-[#111318] bg-[#111318] text-white"
                 : "border-[#E6E8EC] bg-white text-[#111318] hover:border-[#CFD4DC] hover:bg-[#F6F7F9]"
@@ -414,7 +475,9 @@ export function ChangeDetailPage() {
             ) : (
               <ChevronRight className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
             )}
-            <span>See what changed on the page</span>
+            <span>
+              {isInitialScan ? "View captured page text" : "See what changed on the page"}
+            </span>
           </button>
 
           <button
@@ -423,7 +486,7 @@ export function ChangeDetailPage() {
               setDisclosureTab((prev) => (prev === "history" ? null : "history"))
             }
             aria-expanded={disclosureTab === "history"}
-            className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-semibold transition-colors ${
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-semibold transition-colors sm:min-h-[36px] ${
               disclosureTab === "history"
                 ? "border-[#111318] bg-[#111318] text-white"
                 : "border-[#E6E8EC] bg-white text-[#525866] hover:border-[#CFD4DC] hover:bg-[#F6F7F9] hover:text-[#111318]"
@@ -436,11 +499,45 @@ export function ChangeDetailPage() {
 
         {disclosureTab === "changes" && (
           <div className="mt-5">
-            <DiffViewer
-              diffUnified={detail.diff_unified}
-              oldSnapshot={detail.old_snapshot}
-              newSnapshot={detail.new_snapshot}
-            />
+            {isInitialScan ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[#717A8C]">
+                  <span>
+                    Captured v{detail.new_snapshot.version} on{" "}
+                    {formatTimestamp(detail.new_snapshot.fetched_at)} ·{" "}
+                    {formatNumber(detail.new_snapshot.content.length)} chars
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCapturedText()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 text-[12.5px] font-semibold text-[#525866] transition-colors hover:text-[#111318] sm:min-h-0"
+                  >
+                    {copiedCaptured ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#008A52]" strokeWidth={2.3} />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+                        <span>Copy text</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#E6E8EC] bg-[#F6F7F9] p-4">
+                  <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[13.5px] leading-[1.65] text-[#111318]">
+                    {detail.new_snapshot.content || "No readable text was captured."}
+                  </pre>
+                </div>
+              </div>
+            ) : (
+              <DiffViewer
+                diffUnified={detail.diff_unified}
+                oldSnapshot={detail.old_snapshot}
+                newSnapshot={detail.new_snapshot}
+              />
+            )}
           </div>
         )}
 
@@ -461,10 +558,22 @@ export function ChangeDetailPage() {
                   return (
                     <div
                       key={snap.id}
-                      className="flex flex-wrap items-center justify-between gap-3 py-3.5"
+                      className="flex flex-wrap items-center justify-between gap-3 py-3"
                     >
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <span className="text-[13.5px] font-semibold text-[#111318]">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewSnapshotId(snap.id)}
+                        className="group flex min-h-[40px] flex-wrap items-center gap-2 text-left transition-colors sm:min-h-[32px]"
+                      >
+                        <FileText
+                          className="h-3.5 w-3.5 shrink-0 text-[#717A8C] transition-colors group-hover:text-[#0055FF]"
+                          strokeWidth={1.9}
+                          aria-hidden="true"
+                        />
+                        <span className="text-[13.5px] font-semibold text-[#111318] transition-colors group-hover:text-[#0055FF]">
+                          v{snap.version}
+                        </span>
+                        <span className="text-[13.5px] font-medium text-[#525866]">
                           {formatTimestamp(snap.fetched_at)}
                         </span>
                         {isCurrent && (
@@ -475,9 +584,16 @@ export function ChangeDetailPage() {
                         {snap.version === 1 && !relatedChange && (
                           <span className="text-[12.5px] text-[#717A8C]">First snapshot</span>
                         )}
-                      </div>
+                      </button>
 
                       <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewSnapshotId(snap.id)}
+                          className="inline-flex min-h-[36px] items-center text-[12.5px] font-semibold text-[#525866] hover:text-[#111318] sm:min-h-0"
+                        >
+                          View text
+                        </button>
                         {relatedChange && (
                           <>
                             <VerdictBadge
@@ -487,7 +603,7 @@ export function ChangeDetailPage() {
                             {relatedChange.id !== detail.id && (
                               <Link
                                 to={`/updates/${relatedChange.id}`}
-                                className="text-[13px] font-semibold text-[#0055FF] hover:underline"
+                                className="inline-flex min-h-[36px] items-center text-[13px] font-semibold text-[#0055FF] hover:underline sm:min-h-0"
                               >
                                 Read
                               </Link>
@@ -503,6 +619,14 @@ export function ChangeDetailPage() {
           </div>
         )}
       </section>
+
+      <SnapshotPreviewModal
+        open={Boolean(previewSnapshotId)}
+        monitorId={detail.monitor_id}
+        monitorName={detail.monitor_name}
+        snapshotId={previewSnapshotId}
+        onClose={() => setPreviewSnapshotId(null)}
+      />
     </div>
   );
 }
