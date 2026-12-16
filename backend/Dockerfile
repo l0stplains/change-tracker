@@ -16,7 +16,9 @@ CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0
 
 FROM base AS worker
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
-RUN playwright install --with-deps chromium \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 USER tracker
 CMD ["python", "-m", "app.worker"]

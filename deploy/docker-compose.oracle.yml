@@ -1,0 +1,19 @@
+services:
+  proxy:
+    ports: !reset
+      - "127.0.0.1:8085:80"
+      - "10.0.0.30:8085:80"
+    environment:
+      SITE_ADDRESS: ":80"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      proxy:
+        condition: service_healthy
+    profiles:
+      - tunnel
